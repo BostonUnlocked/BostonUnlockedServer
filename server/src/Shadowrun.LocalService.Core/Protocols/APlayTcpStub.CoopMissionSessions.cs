@@ -576,6 +576,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         out completionGateDecision);
 
                     if (shouldApplyCompletionGate
+                        && !IsCheatAuthorized(activeIdentityGuid)
                         && IsMissionCompletedForCareer(
                             authorityIdentityHash,
                             authorityCareerIndex,

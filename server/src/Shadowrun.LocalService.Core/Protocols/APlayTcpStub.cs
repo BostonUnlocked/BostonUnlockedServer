@@ -2912,7 +2912,8 @@ namespace Shadowrun.LocalService.Core.Protocols
 
                                     currentMissionMapName = mapName;
 
-                                    if (IsMissionCompletedForCareer(activeIdentityHash, activeCareerIndex, mapName, completedStoryMissions))
+                                    if (!IsCheatAuthorized(activeIdentityGuid)
+                                        && IsMissionCompletedForCareer(activeIdentityHash, activeCareerIndex, mapName, completedStoryMissions))
                                     {
                                         _logger.Log(new
                                         {
