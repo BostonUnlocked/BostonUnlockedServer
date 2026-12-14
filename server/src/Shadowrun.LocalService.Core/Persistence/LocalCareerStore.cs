@@ -405,7 +405,6 @@ namespace Shadowrun.LocalService.Core.Persistence
                 else if (!(careersObj is ArrayList))
                 {
                     account["Careers"] = careersList;
-                    changed = true;
                 }
 
                 if (changed && saveWhenCreated)

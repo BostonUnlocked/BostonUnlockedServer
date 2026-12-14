@@ -14,6 +14,7 @@ namespace Shadowrun.LocalService.Core.Metagameplay
         public bool ShouldGrantStoryRewards;
         public bool MarkedCompletedEnough;
         public bool InteractedNpcsChanged;
+        public string RejectionReason;
     }
 
     internal sealed class StoryChapterAdvanceResult
@@ -42,16 +43,26 @@ namespace Shadowrun.LocalService.Core.Metagameplay
 
         public StoryMissionStateUpdateResult ApplyMissionState(CareerSlot slot, string storylineName, string missionName, StoryMissionstate targetState)
         {
+            return ApplyMissionState(slot, storylineName, missionName, targetState, true);
+        }
+
+        public StoryMissionStateUpdateResult ApplyClientMissionState(CareerSlot slot, string storylineName, string missionName, StoryMissionstate targetState)
+        {
+            return ApplyMissionState(slot, storylineName, missionName, targetState, false);
+        }
+
+        private StoryMissionStateUpdateResult ApplyMissionState(CareerSlot slot, string storylineName, string missionName, StoryMissionstate targetState, bool allowMissionCompletionTransition)
+        {
             var result = new StoryMissionStateUpdateResult();
             result.TargetState = targetState;
 
             if (slot == null || string.IsNullOrEmpty(storylineName) || string.IsNullOrEmpty(missionName))
             {
+                result.RejectionReason = "invalid-arguments";
                 return result;
             }
 
             var isRepeatableMission = IsRepeatableMission(missionName);
-            result.MarkedCompletedEnough = !isRepeatableMission && targetState >= StoryMissionstate.ReadyToReceiveRewards;
 
             if (slot.MainCampaignMissionStates == null)
             {
@@ -71,16 +82,25 @@ namespace Shadowrun.LocalService.Core.Metagameplay
                 result.Persisted = true;
             }
 
+            if (!allowMissionCompletionTransition && targetState == StoryMissionstate.ReadyToReceiveRewards)
+            {
+                result.RejectionReason = "client-cannot-grant-mission-completion";
+                return result;
+            }
+
             if (isRepeatableMission && targetState == StoryMissionstate.ReadyToReceiveRewards)
             {
+                result.RejectionReason = "repeatable-mission-no-story-rewards";
                 return result;
             }
 
             if (!IsNextStateValid(result.PreviousState, targetState))
             {
+                result.RejectionReason = "invalid-state-transition";
                 return result;
             }
 
+            result.MarkedCompletedEnough = !isRepeatableMission && targetState >= StoryMissionstate.ReadyToReceiveRewards;
             result.ShouldGrantStoryRewards = result.PreviousState == StoryMissionstate.ReadyToReceiveRewards && targetState == StoryMissionstate.Completed;
             slot.MainCampaignMissionStates[missionName] = targetState.ToString();
             result.Accepted = true;

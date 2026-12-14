@@ -33,10 +33,10 @@ namespace Shadowrun.LocalService.Core.Protocols
         private static long _hubDuplicateSessionRetiredTotal;
         private static long _hubReadyFallbackTriggeredTotal;
         private static long _hubReadyFallbackSkippedTotal;
-        private static readonly object HenchmanCollectionCacheLock = new object();
-        private static string CachedSerializedHenchmanCollection;
-        private static int CachedHenchmanCollectionCreationIndex;
-        private static List<PlayerCharacterSnapshot> CachedHenchmanCollectionSnapshots;
+        private readonly object _henchmanCollectionCacheLock = new object();
+        private string _cachedSerializedHenchmanCollection;
+        private int _cachedHenchmanCollectionCreationIndex;
+        private List<PlayerCharacterSnapshot> _cachedHenchmanCollectionSnapshots;
 
         private static string BuildProgressionHubInstanceId(string hubName)
         {

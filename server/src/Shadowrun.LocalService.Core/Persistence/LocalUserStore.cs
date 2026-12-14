@@ -729,31 +729,80 @@ namespace Shadowrun.LocalService.Core.Persistence
 
         public List<OccupiedCareerReference> GetRandomOccupiedCareerReferences(string excludedIdentityHash, int excludedCareerIndex)
         {
-            lock (_lock)
+            return GetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, 0);
+        }
+
+        public List<OccupiedCareerReference> GetRandomOccupiedCareerReferences(string excludedIdentityHash, int excludedCareerIndex, int maxCount)
+        {
+            List<OccupiedCareerReference> results;
+            TryGetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, maxCount, null, out results);
+            return results ?? new List<OccupiedCareerReference>();
+        }
+
+        public bool TryGetRandomOccupiedCareerReferences(
+            string excludedIdentityHash,
+            int excludedCareerIndex,
+            int maxCount,
+            Predicate<OccupiedCareerReference> candidateFilter,
+            out List<OccupiedCareerReference> results)
+        {
+            if (_sqliteStore != null && _sqliteStore.IsEnabled)
             {
-                var store = LoadAccountStoreNoThrow(true);
-                var accounts = GetOrCreateDict(store, AccountStoreAccountsKey);
+                List<OccupiedCareerReference> sqliteResults;
+                if (!_sqliteStore.TryGetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, maxCount, candidateFilter, out sqliteResults) || sqliteResults == null)
+                {
+                    results = null;
+                    return false;
+                }
+
+                ShuffleOccupiedCareerReferences(sqliteResults);
+                results = sqliteResults;
+                return true;
+            }
+
+            try
+            {
+                IDictionary store;
+                lock (_lock)
+                {
+                    store = LoadAccountStoreNoThrow(false);
+                }
+
+                var accounts = GetDict(store, AccountStoreAccountsKey);
                 var candidates = new List<OccupiedCareerReference>();
+                if (accounts == null)
+                {
+                    results = candidates;
+                    return true;
+                }
+
                 var normalizedExcludedIdentity = IsGuidish(excludedIdentityHash) ? NormalizeGuidish(excludedIdentityHash) : null;
 
                 foreach (DictionaryEntry accountEntry in accounts)
                 {
                     var identityHash = accountEntry.Key as string;
-                    if (!IsGuidish(identityHash))
+                    var account = accountEntry.Value as IDictionary;
+                    if (!IsGuidish(identityHash) || account == null)
                     {
                         continue;
                     }
 
                     var normalizedIdentityHash = NormalizeGuidish(identityHash);
-                    var careers = _careerStore != null ? _careerStore.GetCareers(normalizedIdentityHash) : null;
-                    if (careers == null || careers.Count == 0)
+                    var careersList = CoerceToArrayList(account.Contains("Careers") ? account["Careers"] : null);
+                    if (careersList == null || careersList.Count == 0)
                     {
                         continue;
                     }
 
-                    for (var i = 0; i < careers.Count; i++)
+                    for (var i = 0; i < careersList.Count; i++)
                     {
-                        var slot = careers[i];
+                        var dict = careersList[i] as IDictionary;
+                        if (dict == null)
+                        {
+                            continue;
+                        }
+
+                        var slot = CareerSlot.FromDictionary(dict);
                         if (slot == null || !slot.IsOccupied)
                         {
                             continue;
@@ -766,28 +815,39 @@ namespace Shadowrun.LocalService.Core.Persistence
                             continue;
                         }
 
-                        var slotCopy = CareerSlot.FromDictionary(slot.ToDictionary());
-                        if (slotCopy == null)
+                        if (IsNullOrWhiteSpace(slot.CharacterIdentifier))
+                        {
+                            slot.CharacterIdentifier = normalizedIdentityHash + ":" + slot.Index.ToString(CultureInfo.InvariantCulture);
+                        }
+
+                        var candidate = new OccupiedCareerReference
+                        {
+                            IdentityHash = normalizedIdentityHash,
+                            CareerIndex = slot.Index,
+                            Slot = slot,
+                        };
+
+                        if (candidateFilter != null && !candidateFilter(candidate))
                         {
                             continue;
                         }
 
-                        if (IsNullOrWhiteSpace(slotCopy.CharacterIdentifier))
-                        {
-                            slotCopy.CharacterIdentifier = normalizedIdentityHash + ":" + slotCopy.Index.ToString(CultureInfo.InvariantCulture);
-                        }
-
-                        candidates.Add(new OccupiedCareerReference
-                        {
-                            IdentityHash = normalizedIdentityHash,
-                            CareerIndex = slotCopy.Index,
-                            Slot = slotCopy,
-                        });
+                        candidates.Add(candidate);
                     }
                 }
 
                 ShuffleOccupiedCareerReferences(candidates);
-                return candidates;
+                if (maxCount > 0 && candidates.Count > maxCount)
+                {
+                    candidates.RemoveRange(maxCount, candidates.Count - maxCount);
+                }
+                results = candidates;
+                return true;
+            }
+            catch
+            {
+                results = null;
+                return false;
             }
         }
 

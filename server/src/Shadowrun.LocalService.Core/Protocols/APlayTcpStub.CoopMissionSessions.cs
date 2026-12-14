@@ -530,7 +530,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                                     mapName = mapName,
                                     identityGuid = guid,
                                     requestedCreationIndex = requestedCreationIndex,
-                                    currentCreationIndex = CachedHenchmanCollectionCreationIndex,
+                                    currentCreationIndex = _cachedHenchmanCollectionCreationIndex,
                                     selectionCount = parsedSelections.Count,
                                 });
                             }

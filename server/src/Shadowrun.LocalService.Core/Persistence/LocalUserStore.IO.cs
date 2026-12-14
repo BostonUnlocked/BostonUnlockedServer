@@ -40,7 +40,7 @@ namespace Shadowrun.LocalService.Core.Persistence
             try { store.Remove(AccountStoreLegacyIdentityHashKey); } catch { }
         }
 
-        private static ArrayList CoerceToArrayList(object value)
+        internal static ArrayList CoerceToArrayList(object value)
         {
             if (value == null)
             {

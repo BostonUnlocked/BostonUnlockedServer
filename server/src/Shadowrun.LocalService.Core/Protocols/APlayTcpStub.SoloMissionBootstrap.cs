@@ -35,7 +35,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         peer = peer,
                         mapName = mapName,
                         requestedCreationIndex = requestedCreationIndex,
-                        currentCreationIndex = CachedHenchmanCollectionCreationIndex,
+                        currentCreationIndex = _cachedHenchmanCollectionCreationIndex,
                         selectionCount = parsedSelections.Count,
                     });
                     return null;
@@ -128,7 +128,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                     mapName = mapName,
                     henchSelectionCount = parsedSelections.Count,
                     henchResolvedCount = selectedHenchmen != null ? selectedHenchmen.Length : 0,
-                    henchCollectionCreationIndex = parsedSelections.Count > 0 ? parsedSelections[0].CollectionCreationIndex : CachedHenchmanCollectionCreationIndex,
+                    henchCollectionCreationIndex = parsedSelections.Count > 0 ? parsedSelections[0].CollectionCreationIndex : _cachedHenchmanCollectionCreationIndex,
                     henchSelectionCreationIndex = parsedSelections.Count > 0 ? (int?)parsedSelections[0].CollectionCreationIndex : null,
                 });
 

@@ -1007,6 +1007,193 @@ namespace Shadowrun.LocalService.Core.Persistence
             }
         }
 
+        public List<OccupiedCareerReference> GetRandomOccupiedCareerReferences(string excludedIdentityHash, int excludedCareerIndex, int maxCount)
+        {
+            List<OccupiedCareerReference> results;
+            TryGetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, maxCount, null, out results);
+            return results ?? new List<OccupiedCareerReference>();
+        }
+
+        public bool TryGetRandomOccupiedCareerReferences(
+            string excludedIdentityHash,
+            int excludedCareerIndex,
+            int maxCount,
+            Predicate<OccupiedCareerReference> candidateFilter,
+            out List<OccupiedCareerReference> results)
+        {
+            if (!IsEnabled)
+            {
+                results = null;
+                return false;
+            }
+
+            var sw = Stopwatch.StartNew();
+            var collected = new List<OccupiedCareerReference>();
+            var normalizedExcludedIdentity = IsGuidish(excludedIdentityHash) ? NormalizeGuidish(excludedIdentityHash) : null;
+            var scannedAccounts = 0;
+
+            try
+            {
+                using (var connection = OpenConnection())
+                {
+                    var seenIdentities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var sampleLimit = maxCount > 0 ? Math.Max(maxCount * 8, 64) : 0;
+                    var sql = sampleLimit > 0
+                        ? "SELECT identity_hash, account_json FROM accounts ORDER BY RANDOM() LIMIT @limit;"
+                        : "SELECT identity_hash, account_json FROM accounts ORDER BY RANDOM();";
+
+                    var firstPassRows = 0;
+                    using (var command = CreateCommand(connection, null, sql))
+                    {
+                        if (sampleLimit > 0)
+                        {
+                            AddParameter(command, "@limit", sampleLimit);
+                        }
+
+                        using (var reader = command.ExecuteReader())
+                        {
+                            while (reader.Read())
+                            {
+                                firstPassRows++;
+                                scannedAccounts++;
+                                var identityHash = reader.IsDBNull(0) ? null : reader.GetString(0);
+                                var accountJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+                                if (!IsGuidish(identityHash) || IsNullOrWhiteSpace(accountJson))
+                                {
+                                    continue;
+                                }
+
+                                var normalizedIdentityHash = NormalizeGuidish(identityHash);
+                                seenIdentities.Add(normalizedIdentityHash);
+                                AppendOccupiedCareerReferences(collected, normalizedIdentityHash, accountJson, normalizedExcludedIdentity, excludedCareerIndex, maxCount, candidateFilter);
+                                if (maxCount > 0 && collected.Count >= maxCount)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (maxCount > 0 && collected.Count < maxCount && sampleLimit > 0 && firstPassRows >= sampleLimit)
+                    {
+                        using (var command = CreateCommand(connection, null, "SELECT identity_hash, account_json FROM accounts ORDER BY RANDOM();"))
+                        using (var reader = command.ExecuteReader())
+                        {
+                            while (reader.Read())
+                            {
+                                scannedAccounts++;
+                                var identityHash = reader.IsDBNull(0) ? null : reader.GetString(0);
+                                var accountJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+                                if (!IsGuidish(identityHash) || IsNullOrWhiteSpace(accountJson))
+                                {
+                                    continue;
+                                }
+
+                                var normalizedIdentityHash = NormalizeGuidish(identityHash);
+                                if (!seenIdentities.Add(normalizedIdentityHash))
+                                {
+                                    continue;
+                                }
+
+                                AppendOccupiedCareerReferences(collected, normalizedIdentityHash, accountJson, normalizedExcludedIdentity, excludedCareerIndex, maxCount, candidateFilter);
+                                if (collected.Count >= maxCount)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                LogOperation("random-occupied-careers", sw, new
+                {
+                    requestedCount = maxCount,
+                    returnedCount = collected.Count,
+                    scannedAccounts = scannedAccounts,
+                });
+                results = collected;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogFailure("random-occupied-careers-failed", sw, ex, new
+                {
+                    requestedCount = maxCount,
+                    scannedAccounts = scannedAccounts,
+                });
+                results = null;
+                return false;
+            }
+        }
+
+        private static void AppendOccupiedCareerReferences(
+            List<OccupiedCareerReference> results,
+            string normalizedIdentityHash,
+            string accountJson,
+            string normalizedExcludedIdentity,
+            int excludedCareerIndex,
+            int maxCount,
+            Predicate<OccupiedCareerReference> candidateFilter)
+        {
+            var account = DeserializeDictionary(accountJson);
+            if (account == null)
+            {
+                return;
+            }
+
+            var careersList = LocalUserStore.CoerceToArrayList(account.Contains("Careers") ? account["Careers"] : null);
+            if (careersList == null || careersList.Count == 0)
+            {
+                return;
+            }
+
+            for (var i = 0; i < careersList.Count; i++)
+            {
+                var dict = careersList[i] as IDictionary;
+                if (dict == null)
+                {
+                    continue;
+                }
+
+                var slot = CareerSlot.FromDictionary(dict);
+                if (slot == null || !slot.IsOccupied)
+                {
+                    continue;
+                }
+
+                if (!IsNullOrWhiteSpace(normalizedExcludedIdentity)
+                    && string.Equals(normalizedIdentityHash, normalizedExcludedIdentity, StringComparison.OrdinalIgnoreCase)
+                    && slot.Index == excludedCareerIndex)
+                {
+                    continue;
+                }
+
+                if (IsNullOrWhiteSpace(slot.CharacterIdentifier))
+                {
+                    slot.CharacterIdentifier = normalizedIdentityHash + ":" + slot.Index.ToString(CultureInfo.InvariantCulture);
+                }
+
+                var candidate = new OccupiedCareerReference
+                {
+                    IdentityHash = normalizedIdentityHash,
+                    CareerIndex = slot.Index,
+                    Slot = slot,
+                };
+
+                if (candidateFilter != null && !candidateFilter(candidate))
+                {
+                    continue;
+                }
+
+                results.Add(candidate);
+
+                if (maxCount > 0 && results.Count >= maxCount)
+                {
+                    break;
+                }
+            }
+        }
+
         public IDictionary LoadAccountForIdentityNoThrow(string identityHash, bool createIfMissing)
         {
             if (!IsEnabled)

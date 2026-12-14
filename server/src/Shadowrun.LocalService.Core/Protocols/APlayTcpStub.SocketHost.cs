@@ -8,6 +8,7 @@ namespace Shadowrun.LocalService.Core.Protocols
     {
         public void Run(ManualResetEvent stopEvent)
         {
+            WarmDefaultHenchmanSnapshots();
             var listener = new TcpListener(ResolveBindAddress(_options.Host), _options.APlayPort);
             listener.Start();
             _logger.Log(new
@@ -17,9 +18,12 @@ namespace Shadowrun.LocalService.Core.Protocols
                 message = string.Format("tcp stub listening on {0}:{1}", _options.Host, _options.APlayPort),
             });
 
+            StartDailyHenchmanCollectionRefresh(stopEvent);
+
             ThreadPool.QueueUserWorkItem(delegate
             {
                 stopEvent.WaitOne();
+                StopDailyHenchmanCollectionRefresh();
                 try { listener.Stop(); }
                 catch { }
             });
