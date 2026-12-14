@@ -729,66 +729,93 @@ namespace Shadowrun.LocalService.Core.Persistence
 
         public List<OccupiedCareerReference> GetRandomOccupiedCareerReferences(string excludedIdentityHash, int excludedCareerIndex)
         {
+            return GetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, 0);
+        }
+
+        public List<OccupiedCareerReference> GetRandomOccupiedCareerReferences(string excludedIdentityHash, int excludedCareerIndex, int maxCount)
+        {
+            if (_sqliteStore != null && _sqliteStore.IsEnabled)
+            {
+                var sqliteResults = _sqliteStore.GetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, maxCount);
+                if (sqliteResults != null)
+                {
+                    ShuffleOccupiedCareerReferences(sqliteResults);
+                    return sqliteResults;
+                }
+            }
+
+            IDictionary store;
             lock (_lock)
             {
-                var store = LoadAccountStoreNoThrow(true);
-                var accounts = GetOrCreateDict(store, AccountStoreAccountsKey);
-                var candidates = new List<OccupiedCareerReference>();
-                var normalizedExcludedIdentity = IsGuidish(excludedIdentityHash) ? NormalizeGuidish(excludedIdentityHash) : null;
+                store = LoadAccountStoreNoThrow(false);
+            }
 
-                foreach (DictionaryEntry accountEntry in accounts)
-                {
-                    var identityHash = accountEntry.Key as string;
-                    if (!IsGuidish(identityHash))
-                    {
-                        continue;
-                    }
-
-                    var normalizedIdentityHash = NormalizeGuidish(identityHash);
-                    var careers = _careerStore != null ? _careerStore.GetCareers(normalizedIdentityHash) : null;
-                    if (careers == null || careers.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    for (var i = 0; i < careers.Count; i++)
-                    {
-                        var slot = careers[i];
-                        if (slot == null || !slot.IsOccupied)
-                        {
-                            continue;
-                        }
-
-                        if (!IsNullOrWhiteSpace(normalizedExcludedIdentity)
-                            && string.Equals(normalizedIdentityHash, normalizedExcludedIdentity, StringComparison.OrdinalIgnoreCase)
-                            && slot.Index == excludedCareerIndex)
-                        {
-                            continue;
-                        }
-
-                        var slotCopy = CareerSlot.FromDictionary(slot.ToDictionary());
-                        if (slotCopy == null)
-                        {
-                            continue;
-                        }
-
-                        if (IsNullOrWhiteSpace(slotCopy.CharacterIdentifier))
-                        {
-                            slotCopy.CharacterIdentifier = normalizedIdentityHash + ":" + slotCopy.Index.ToString(CultureInfo.InvariantCulture);
-                        }
-
-                        candidates.Add(new OccupiedCareerReference
-                        {
-                            IdentityHash = normalizedIdentityHash,
-                            CareerIndex = slotCopy.Index,
-                            Slot = slotCopy,
-                        });
-                    }
-                }
-
-                ShuffleOccupiedCareerReferences(candidates);
+            var accounts = GetDict(store, AccountStoreAccountsKey);
+            var candidates = new List<OccupiedCareerReference>();
+            if (accounts == null)
+            {
                 return candidates;
             }
+
+            var normalizedExcludedIdentity = IsGuidish(excludedIdentityHash) ? NormalizeGuidish(excludedIdentityHash) : null;
+
+            foreach (DictionaryEntry accountEntry in accounts)
+            {
+                var identityHash = accountEntry.Key as string;
+                var account = accountEntry.Value as IDictionary;
+                if (!IsGuidish(identityHash) || account == null)
+                {
+                    continue;
+                }
+
+                var normalizedIdentityHash = NormalizeGuidish(identityHash);
+                var careersList = CoerceToArrayList(account.Contains("Careers") ? account["Careers"] : null);
+                if (careersList == null || careersList.Count == 0)
+                {
+                    continue;
+                }
+
+                for (var i = 0; i < careersList.Count; i++)
+                {
+                    var dict = careersList[i] as IDictionary;
+                    if (dict == null)
+                    {
+                        continue;
+                    }
+
+                    var slot = CareerSlot.FromDictionary(dict);
+                    if (slot == null || !slot.IsOccupied)
+                    {
+                        continue;
+                    }
+
+                    if (!IsNullOrWhiteSpace(normalizedExcludedIdentity)
+                        && string.Equals(normalizedIdentityHash, normalizedExcludedIdentity, StringComparison.OrdinalIgnoreCase)
+                        && slot.Index == excludedCareerIndex)
+                    {
+                        continue;
+                    }
+
+                    if (IsNullOrWhiteSpace(slot.CharacterIdentifier))
+                    {
+                        slot.CharacterIdentifier = normalizedIdentityHash + ":" + slot.Index.ToString(CultureInfo.InvariantCulture);
+                    }
+
+                    candidates.Add(new OccupiedCareerReference
+                    {
+                        IdentityHash = normalizedIdentityHash,
+                        CareerIndex = slot.Index,
+                        Slot = slot,
+                    });
+                }
+            }
+
+            ShuffleOccupiedCareerReferences(candidates);
+            if (maxCount > 0 && candidates.Count > maxCount)
+            {
+                candidates.RemoveRange(maxCount, candidates.Count - maxCount);
+            }
+            return candidates;
         }
 
         public CareerSlot GetOrCreateCareer(int index, bool markOccupied)

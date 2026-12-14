@@ -17,9 +17,12 @@ namespace Shadowrun.LocalService.Core.Protocols
                 message = string.Format("tcp stub listening on {0}:{1}", _options.Host, _options.APlayPort),
             });
 
+            StartDailyHenchmanCollectionRefresh(stopEvent);
+
             ThreadPool.QueueUserWorkItem(delegate
             {
                 stopEvent.WaitOne();
+                StopDailyHenchmanCollectionRefresh();
                 try { listener.Stop(); }
                 catch { }
             });

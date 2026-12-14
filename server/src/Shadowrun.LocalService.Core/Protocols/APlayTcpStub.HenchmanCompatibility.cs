@@ -1,9 +1,11 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Web.Script.Serialization;
 using Cliffhanger.SRO.ServerClientCommons;
 using Cliffhanger.SRO.ServerClientCommons.Definitions;
@@ -16,7 +18,11 @@ namespace Shadowrun.LocalService.Core.Protocols
     public sealed partial class APlayTcpStub
     {
         private const int HenchmanCollectionHistoryLength = 64;
+        private const int DailyPlayerDerivedHenchmanCount = 3;
+        private const int DailyPlayerDerivedCandidateSampleSize = 24;
         private const string PlaceholderCareerName = "NewRunner";
+        private static readonly TimeSpan DailyHenchmanCheckInterval = TimeSpan.FromMinutes(5);
+        private static readonly object DefaultHenchmanSnapshotsLock = new object();
 
         private sealed class HenchmanCollectionCacheEntry
         {
@@ -25,112 +31,264 @@ namespace Shadowrun.LocalService.Core.Protocols
             public List<PlayerCharacterSnapshot> Snapshots;
         }
 
-        private static readonly LinkedList<HenchmanCollectionCacheEntry> HenchmanCollectionHistory = new LinkedList<HenchmanCollectionCacheEntry>();
         private static DateTime CachedDefaultHenchmanSnapshotsLastWriteUtc;
         private static List<PlayerCharacterSnapshot> CachedDefaultHenchmanSnapshots;
-        private static int NextHenchmanCollectionCreationIndex = 1;
 
-        private string SerializeDefaultHenchmanCollection(string activeIdentityHash, int activeCareerIndex)
+        private readonly LinkedList<HenchmanCollectionCacheEntry> _henchmanCollectionHistory = new LinkedList<HenchmanCollectionCacheEntry>();
+        private int _nextHenchmanCollectionCreationIndex = 1;
+        private long _dailyHenchmanCollectionUtcDateTicks;
+        private int _dailyHenchmanRefreshInProgress;
+        private Timer _dailyHenchmanRefreshTimer;
+
+        private void StartDailyHenchmanCollectionRefresh(ManualResetEvent stopEvent)
         {
-            lock (HenchmanCollectionCacheLock)
+            TriggerDailyHenchmanCollectionRefreshAsync(DateTime.UtcNow.Date.Ticks, "startup");
+
+            lock (_henchmanCollectionCacheLock)
+            {
+                if (_dailyHenchmanRefreshTimer == null)
+                {
+                    _dailyHenchmanRefreshTimer = new Timer(
+                        delegate
+                        {
+                            if (stopEvent != null && stopEvent.WaitOne(0))
+                            {
+                                return;
+                            }
+
+                            var todayUtcTicks = DateTime.UtcNow.Date.Ticks;
+                            if (Interlocked.Read(ref _dailyHenchmanCollectionUtcDateTicks) != todayUtcTicks)
+                            {
+                                TriggerDailyHenchmanCollectionRefreshAsync(todayUtcTicks, "daily-timer");
+                            }
+                        },
+                        null,
+                        DailyHenchmanCheckInterval,
+                        DailyHenchmanCheckInterval);
+                }
+            }
+        }
+
+        private void StopDailyHenchmanCollectionRefresh()
+        {
+            Timer timerToDispose;
+            lock (_henchmanCollectionCacheLock)
+            {
+                timerToDispose = _dailyHenchmanRefreshTimer;
+                _dailyHenchmanRefreshTimer = null;
+            }
+
+            if (timerToDispose != null)
+            {
+                try { timerToDispose.Dispose(); }
+                catch { }
+            }
+        }
+
+        private void TriggerDailyHenchmanCollectionRefreshAsync(long targetUtcDateTicks, string reason)
+        {
+            if (Interlocked.CompareExchange(ref _dailyHenchmanRefreshInProgress, 1, 0) != 0)
+            {
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    var defaultSnapshots = GetDefaultHenchmanSnapshotsNoLock();
-                    var collectionSnapshots = new List<PlayerCharacterSnapshot>();
-                    if (defaultSnapshots != null && defaultSnapshots.Count > 0)
+                    RefreshDailyHenchmanCollectionBackground(targetUtcDateTicks, reason);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _dailyHenchmanRefreshInProgress, 0);
+                }
+            });
+        }
+
+        private void RefreshDailyHenchmanCollectionBackground(long targetUtcDateTicks, string reason)
+        {
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                var collectionSnapshots = BuildClonedDefaultHenchmanSnapshots();
+                var defaultCount = collectionSnapshots.Count;
+
+                var playerDerivedSnapshots = BuildDailyPlayerDerivedHenchmanSnapshots(DailyPlayerDerivedHenchmanCount);
+                var playerDerivedCount = 0;
+                if (playerDerivedSnapshots != null && playerDerivedSnapshots.Count > 0)
+                {
+                    for (var i = 0; i < playerDerivedSnapshots.Count; i++)
                     {
-                        for (var i = 0; i < defaultSnapshots.Count; i++)
+                        var snapshot = playerDerivedSnapshots[i];
+                        if (snapshot == null || ContainsDuplicateHenchmanSnapshot(collectionSnapshots, snapshot))
                         {
-                            var src = defaultSnapshots[i];
-                            if (src == null)
-                            {
-                                continue;
-                            }
-
-                            var clone = src.Copy() as PlayerCharacterSnapshot;
-                            if (clone == null)
-                            {
-                                continue;
-                            }
-
-                            clone.IsHenchman = true;
-                            clone.PlayerId = 0UL;
-                            clone.WantsBackgroundChange = false;
-                            EnsureHenchmanSnapshotHasValidLoadout(clone);
-                            collectionSnapshots.Add(clone);
+                            continue;
                         }
+
+                        collectionSnapshots.Add(snapshot);
+                        playerDerivedCount++;
+                    }
+                }
+
+                if (collectionSnapshots.Count == 0)
+                {
+                    collectionSnapshots = BuildFallbackHenchmanSnapshots();
+                }
+
+                collectionSnapshots.Sort(
+                    delegate(PlayerCharacterSnapshot a, PlayerCharacterSnapshot b)
+                    {
+                        var an = a != null ? a.CharacterName : null;
+                        var bn = b != null ? b.CharacterName : null;
+                        return string.CompareOrdinal(an ?? string.Empty, bn ?? string.Empty);
+                    });
+
+                int creationIndex;
+                lock (_henchmanCollectionCacheLock)
+                {
+                    RegisterHenchmanCollectionNoLock(collectionSnapshots);
+                    creationIndex = _cachedHenchmanCollectionCreationIndex;
+                    Interlocked.Exchange(ref _dailyHenchmanCollectionUtcDateTicks, targetUtcDateTicks);
+                }
+
+                if (_logger != null)
+                {
+                    _logger.Log(new
+                    {
+                        ts = RequestLogger.UtcNowIso(),
+                        type = "daily-henchman-collection-refreshed",
+                        reason = reason ?? string.Empty,
+                        utcDate = new DateTime(targetUtcDateTicks, DateTimeKind.Utc).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                        creationIndex = creationIndex,
+                        defaultCount = defaultCount,
+                        playerDerivedCount = playerDerivedCount,
+                        totalCount = collectionSnapshots.Count,
+                        elapsedMs = sw.ElapsedMilliseconds,
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_logger != null)
+                {
+                    _logger.Log(new
+                    {
+                        ts = RequestLogger.UtcNowIso(),
+                        type = "daily-henchman-collection-refresh-failed",
+                        reason = reason ?? string.Empty,
+                        error = ex.Message,
+                        elapsedMs = sw.ElapsedMilliseconds,
+                    });
+                }
+            }
+        }
+
+        private string SerializeDefaultHenchmanCollection(string activeIdentityHash, int activeCareerIndex)
+        {
+            var todayUtcTicks = DateTime.UtcNow.Date.Ticks;
+            string cachedSerialized;
+            long cachedDateTicks;
+            lock (_henchmanCollectionCacheLock)
+            {
+                cachedSerialized = _cachedSerializedHenchmanCollection;
+                cachedDateTicks = Interlocked.Read(ref _dailyHenchmanCollectionUtcDateTicks);
+                if (IsNullOrWhiteSpace(cachedSerialized))
+                {
+                    var defaultSnapshots = BuildClonedDefaultHenchmanSnapshots();
+                    if (defaultSnapshots.Count == 0)
+                    {
+                        defaultSnapshots = BuildFallbackHenchmanSnapshots();
                     }
 
-                    var playerDerivedSnapshots = BuildPlayerDerivedHenchmanSnapshots(activeIdentityHash, activeCareerIndex, 3);
-                    if (playerDerivedSnapshots != null && playerDerivedSnapshots.Count > 0)
-                    {
-                        for (var i = 0; i < playerDerivedSnapshots.Count; i++)
+                    defaultSnapshots.Sort(
+                        delegate(PlayerCharacterSnapshot a, PlayerCharacterSnapshot b)
                         {
-                            var snapshot = playerDerivedSnapshots[i];
-                            if (snapshot == null || ContainsDuplicateHenchmanSnapshot(collectionSnapshots, snapshot))
-                            {
-                                continue;
-                            }
+                            var an = a != null ? a.CharacterName : null;
+                            var bn = b != null ? b.CharacterName : null;
+                            return string.CompareOrdinal(an ?? string.Empty, bn ?? string.Empty);
+                        });
 
-                            collectionSnapshots.Add(snapshot);
-                        }
-                    }
+                    cachedSerialized = RegisterHenchmanCollectionNoLock(defaultSnapshots);
+                }
+            }
 
-                    if (collectionSnapshots.Count > 0)
+            if (cachedDateTicks != todayUtcTicks)
+            {
+                TriggerDailyHenchmanCollectionRefreshAsync(todayUtcTicks, cachedDateTicks == 0L ? "initial-fallback" : "utc-day-rollover");
+            }
+
+            return cachedSerialized;
+        }
+
+        private List<PlayerCharacterSnapshot> BuildClonedDefaultHenchmanSnapshots()
+        {
+            var collectionSnapshots = new List<PlayerCharacterSnapshot>();
+            var defaultSnapshots = GetDefaultHenchmanSnapshots();
+            if (defaultSnapshots == null || defaultSnapshots.Count == 0)
+            {
+                return collectionSnapshots;
+            }
+
+            for (var i = 0; i < defaultSnapshots.Count; i++)
+            {
+                var src = defaultSnapshots[i];
+                if (src == null)
+                {
+                    continue;
+                }
+
+                var clone = src.Copy() as PlayerCharacterSnapshot;
+                if (clone == null)
+                {
+                    continue;
+                }
+
+                clone.IsHenchman = true;
+                clone.PlayerId = 0UL;
+                clone.WantsBackgroundChange = false;
+                EnsureHenchmanSnapshotHasValidLoadout(clone);
+                collectionSnapshots.Add(clone);
+            }
+
+            return collectionSnapshots;
+        }
+
+        private static List<PlayerCharacterSnapshot> GetDefaultHenchmanSnapshots()
+        {
+            lock (DefaultHenchmanSnapshotsLock)
+            {
+                try
+                {
+                    var staticDataPath = TryFindMetagameplayStaticDataPath();
+                    if (!IsNullOrWhiteSpace(staticDataPath) && File.Exists(staticDataPath))
                     {
-                        collectionSnapshots.Sort(
-                            delegate(PlayerCharacterSnapshot a, PlayerCharacterSnapshot b)
-                            {
-                                var an = a != null ? a.CharacterName : null;
-                                var bn = b != null ? b.CharacterName : null;
-                                return string.CompareOrdinal(an ?? string.Empty, bn ?? string.Empty);
-                            });
+                        var lastWriteUtc = File.GetLastWriteTimeUtc(staticDataPath);
+                        if (CachedDefaultHenchmanSnapshots != null && CachedDefaultHenchmanSnapshots.Count > 0 && lastWriteUtc == CachedDefaultHenchmanSnapshotsLastWriteUtc)
+                        {
+                            return CachedDefaultHenchmanSnapshots;
+                        }
 
-                        return RegisterHenchmanCollectionNoLock(collectionSnapshots);
+                        var snapshots = TryLoadDefaultHenchmanSnapshotsFromMetagameplay(staticDataPath);
+                        if (snapshots != null && snapshots.Count > 0)
+                        {
+                            CachedDefaultHenchmanSnapshots = snapshots;
+                            CachedDefaultHenchmanSnapshotsLastWriteUtc = lastWriteUtc;
+                            return CachedDefaultHenchmanSnapshots;
+                        }
                     }
                 }
                 catch
                 {
                 }
 
-                return RegisterHenchmanCollectionNoLock(BuildFallbackHenchmanSnapshots());
-            }
-        }
-
-        private static List<PlayerCharacterSnapshot> GetDefaultHenchmanSnapshotsNoLock()
-        {
-            try
-            {
-                var staticDataPath = TryFindMetagameplayStaticDataPath();
-                if (!IsNullOrWhiteSpace(staticDataPath) && File.Exists(staticDataPath))
+                if (CachedDefaultHenchmanSnapshots == null || CachedDefaultHenchmanSnapshots.Count == 0)
                 {
-                    var lastWriteUtc = File.GetLastWriteTimeUtc(staticDataPath);
-                    if (CachedDefaultHenchmanSnapshots != null && CachedDefaultHenchmanSnapshots.Count > 0 && lastWriteUtc == CachedDefaultHenchmanSnapshotsLastWriteUtc)
-                    {
-                        return CachedDefaultHenchmanSnapshots;
-                    }
-
-                    var snapshots = TryLoadDefaultHenchmanSnapshotsFromMetagameplay(staticDataPath);
-                    if (snapshots != null && snapshots.Count > 0)
-                    {
-                        CachedDefaultHenchmanSnapshots = snapshots;
-                        CachedDefaultHenchmanSnapshotsLastWriteUtc = lastWriteUtc;
-                        return CachedDefaultHenchmanSnapshots;
-                    }
+                    CachedDefaultHenchmanSnapshots = BuildFallbackHenchmanSnapshots();
+                    CachedDefaultHenchmanSnapshotsLastWriteUtc = DateTime.MinValue;
                 }
-            }
-            catch
-            {
-            }
 
-            if (CachedDefaultHenchmanSnapshots == null || CachedDefaultHenchmanSnapshots.Count == 0)
-            {
-                CachedDefaultHenchmanSnapshots = BuildFallbackHenchmanSnapshots();
-                CachedDefaultHenchmanSnapshotsLastWriteUtc = DateTime.MinValue;
+                return CachedDefaultHenchmanSnapshots;
             }
-
-            return CachedDefaultHenchmanSnapshots;
         }
 
         private string RegisterHenchmanCollectionNoLock(List<PlayerCharacterSnapshot> snapshots)
@@ -162,10 +320,10 @@ namespace Shadowrun.LocalService.Core.Protocols
                 henches.Add(entry);
             }
 
-            var creationIndex = NextHenchmanCollectionCreationIndex++;
+            var creationIndex = _nextHenchmanCollectionCreationIndex++;
             if (creationIndex <= 0)
             {
-                NextHenchmanCollectionCreationIndex = 2;
+                _nextHenchmanCollectionCreationIndex = 2;
                 creationIndex = 1;
             }
 
@@ -183,20 +341,20 @@ namespace Shadowrun.LocalService.Core.Protocols
                 Snapshots = snapshots,
             };
 
-            HenchmanCollectionHistory.AddFirst(historyEntry);
-            while (HenchmanCollectionHistory.Count > HenchmanCollectionHistoryLength)
+            _henchmanCollectionHistory.AddFirst(historyEntry);
+            while (_henchmanCollectionHistory.Count > HenchmanCollectionHistoryLength)
             {
-                HenchmanCollectionHistory.RemoveLast();
+                _henchmanCollectionHistory.RemoveLast();
             }
 
-            CachedSerializedHenchmanCollection = serialized;
-            CachedHenchmanCollectionCreationIndex = creationIndex;
-            CachedHenchmanCollectionSnapshots = snapshots;
+            _cachedSerializedHenchmanCollection = serialized;
+            _cachedHenchmanCollectionCreationIndex = creationIndex;
+            _cachedHenchmanCollectionSnapshots = snapshots;
 
             return serialized;
         }
 
-        private List<PlayerCharacterSnapshot> BuildPlayerDerivedHenchmanSnapshots(string activeIdentityHash, int activeCareerIndex, int targetCount)
+        private List<PlayerCharacterSnapshot> BuildDailyPlayerDerivedHenchmanSnapshots(int targetCount)
         {
             if (_userStore == null || targetCount <= 0)
             {
@@ -205,7 +363,7 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             try
             {
-                var candidates = _userStore.GetRandomOccupiedCareerReferences(activeIdentityHash, activeCareerIndex);
+                var candidates = _userStore.GetRandomOccupiedCareerReferences(null, -1, DailyPlayerDerivedCandidateSampleSize);
                 if (candidates == null || candidates.Count == 0)
                 {
                     return null;
@@ -332,9 +490,9 @@ namespace Shadowrun.LocalService.Core.Protocols
                 }
             }
 
-            lock (HenchmanCollectionCacheLock)
+            lock (_henchmanCollectionCacheLock)
             {
-                foreach (var entry in HenchmanCollectionHistory)
+                foreach (var entry in _henchmanCollectionHistory)
                 {
                     if (entry != null && entry.CreationIndex == requestedCreationIndex && entry.Snapshots != null && entry.Snapshots.Count > 0)
                     {

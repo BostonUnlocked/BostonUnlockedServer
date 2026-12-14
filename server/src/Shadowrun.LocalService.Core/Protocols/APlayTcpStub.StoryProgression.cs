@@ -50,8 +50,11 @@ namespace Shadowrun.LocalService.Core.Protocols
                             if (slot != null)
                             {
                                 slotForStoryRewards = slot;
-                                storyStateUpdate = _storyProgressionService.ApplyMissionState(slot, "Main Campaign", missionName, parsedTarget);
-                                _userStore.UpsertCareer(activeIdentityHash, slot);
+                                storyStateUpdate = _storyProgressionService.ApplyClientMissionState(slot, "Main Campaign", missionName, parsedTarget);
+                                if (storyStateUpdate.Persisted)
+                                {
+                                    _userStore.UpsertCareer(activeIdentityHash, slot);
+                                }
                             }
                         }
                         catch
@@ -70,6 +73,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         {
                             ts = RequestLogger.UtcNowIso(),
                             type = "story-state-ignored",
+                            reason = storyStateUpdate.RejectionReason ?? "rejected",
                             peer = peer,
                             mission = missionName,
                             previousState = storyStateUpdate.PreviousState.ToString(),
