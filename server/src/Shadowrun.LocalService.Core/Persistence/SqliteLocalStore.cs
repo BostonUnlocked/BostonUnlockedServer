@@ -1009,13 +1009,26 @@ namespace Shadowrun.LocalService.Core.Persistence
 
         public List<OccupiedCareerReference> GetRandomOccupiedCareerReferences(string excludedIdentityHash, int excludedCareerIndex, int maxCount)
         {
+            List<OccupiedCareerReference> results;
+            TryGetRandomOccupiedCareerReferences(excludedIdentityHash, excludedCareerIndex, maxCount, null, out results);
+            return results ?? new List<OccupiedCareerReference>();
+        }
+
+        public bool TryGetRandomOccupiedCareerReferences(
+            string excludedIdentityHash,
+            int excludedCareerIndex,
+            int maxCount,
+            Predicate<OccupiedCareerReference> candidateFilter,
+            out List<OccupiedCareerReference> results)
+        {
             if (!IsEnabled)
             {
-                return null;
+                results = null;
+                return false;
             }
 
             var sw = Stopwatch.StartNew();
-            var results = new List<OccupiedCareerReference>();
+            var collected = new List<OccupiedCareerReference>();
             var normalizedExcludedIdentity = IsGuidish(excludedIdentityHash) ? NormalizeGuidish(excludedIdentityHash) : null;
             var scannedAccounts = 0;
 
@@ -1052,8 +1065,8 @@ namespace Shadowrun.LocalService.Core.Persistence
 
                                 var normalizedIdentityHash = NormalizeGuidish(identityHash);
                                 seenIdentities.Add(normalizedIdentityHash);
-                                AppendOccupiedCareerReferences(results, normalizedIdentityHash, accountJson, normalizedExcludedIdentity, excludedCareerIndex, maxCount);
-                                if (maxCount > 0 && results.Count >= maxCount)
+                                AppendOccupiedCareerReferences(collected, normalizedIdentityHash, accountJson, normalizedExcludedIdentity, excludedCareerIndex, maxCount, candidateFilter);
+                                if (maxCount > 0 && collected.Count >= maxCount)
                                 {
                                     break;
                                 }
@@ -1061,7 +1074,7 @@ namespace Shadowrun.LocalService.Core.Persistence
                         }
                     }
 
-                    if (maxCount > 0 && results.Count < maxCount && sampleLimit > 0 && firstPassRows >= sampleLimit)
+                    if (maxCount > 0 && collected.Count < maxCount && sampleLimit > 0 && firstPassRows >= sampleLimit)
                     {
                         using (var command = CreateCommand(connection, null, "SELECT identity_hash, account_json FROM accounts ORDER BY RANDOM();"))
                         using (var reader = command.ExecuteReader())
@@ -1082,8 +1095,8 @@ namespace Shadowrun.LocalService.Core.Persistence
                                     continue;
                                 }
 
-                                AppendOccupiedCareerReferences(results, normalizedIdentityHash, accountJson, normalizedExcludedIdentity, excludedCareerIndex, maxCount);
-                                if (results.Count >= maxCount)
+                                AppendOccupiedCareerReferences(collected, normalizedIdentityHash, accountJson, normalizedExcludedIdentity, excludedCareerIndex, maxCount, candidateFilter);
+                                if (collected.Count >= maxCount)
                                 {
                                     break;
                                 }
@@ -1095,10 +1108,11 @@ namespace Shadowrun.LocalService.Core.Persistence
                 LogOperation("random-occupied-careers", sw, new
                 {
                     requestedCount = maxCount,
-                    returnedCount = results.Count,
+                    returnedCount = collected.Count,
                     scannedAccounts = scannedAccounts,
                 });
-                return results;
+                results = collected;
+                return true;
             }
             catch (Exception ex)
             {
@@ -1107,7 +1121,8 @@ namespace Shadowrun.LocalService.Core.Persistence
                     requestedCount = maxCount,
                     scannedAccounts = scannedAccounts,
                 });
-                return results;
+                results = null;
+                return false;
             }
         }
 
@@ -1117,7 +1132,8 @@ namespace Shadowrun.LocalService.Core.Persistence
             string accountJson,
             string normalizedExcludedIdentity,
             int excludedCareerIndex,
-            int maxCount)
+            int maxCount,
+            Predicate<OccupiedCareerReference> candidateFilter)
         {
             var account = DeserializeDictionary(accountJson);
             if (account == null)
@@ -1157,12 +1173,19 @@ namespace Shadowrun.LocalService.Core.Persistence
                     slot.CharacterIdentifier = normalizedIdentityHash + ":" + slot.Index.ToString(CultureInfo.InvariantCulture);
                 }
 
-                results.Add(new OccupiedCareerReference
+                var candidate = new OccupiedCareerReference
                 {
                     IdentityHash = normalizedIdentityHash,
                     CareerIndex = slot.Index,
                     Slot = slot,
-                });
+                };
+
+                if (candidateFilter != null && !candidateFilter(candidate))
+                {
+                    continue;
+                }
+
+                results.Add(candidate);
 
                 if (maxCount > 0 && results.Count >= maxCount)
                 {

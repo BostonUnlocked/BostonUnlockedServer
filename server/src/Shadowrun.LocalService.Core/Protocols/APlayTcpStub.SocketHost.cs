@@ -8,6 +8,7 @@ namespace Shadowrun.LocalService.Core.Protocols
     {
         public void Run(ManualResetEvent stopEvent)
         {
+            WarmDefaultHenchmanSnapshots();
             var listener = new TcpListener(ResolveBindAddress(_options.Host), _options.APlayPort);
             listener.Start();
             _logger.Log(new
