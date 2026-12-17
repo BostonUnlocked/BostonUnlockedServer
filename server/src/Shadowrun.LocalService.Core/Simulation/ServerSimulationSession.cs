@@ -350,10 +350,20 @@ namespace Shadowrun.LocalService.Core.Simulation
                 staticDataDir = staticDataDir,
             });
 
+            var aiSeed0 = seed0 ^ 0x9E3779B9u;
+            var aiSeed1 = seed1 ^ 0x85EBCA6Bu;
+            var aiSeed2 = seed2 ^ 0xC2B2AE35u;
+            var aiSeed3 = seed3 ^ 0x27D4EB2Fu;
+            if ((aiSeed0 | aiSeed1 | aiSeed2 | aiSeed3) == 0u)
+            {
+                aiSeed3 = 1u;
+            }
+            var aiPlannerRandom = new XORShiftRandomNumberGenerator(aiSeed0, aiSeed1, aiSeed2, aiSeed3);
+
             IAiPlanner aiPlanner = new PortedAiPlanner(
                 enableAiLogic,
                 gameworldInstance,
-                random,
+                aiPlannerRandom,
                 new EntityComponentAiBehaviourConfigLookup(),
                 new SkillSelectionStrategyFactory(gameworldInstance),
                 new BasicValuationFactory());
