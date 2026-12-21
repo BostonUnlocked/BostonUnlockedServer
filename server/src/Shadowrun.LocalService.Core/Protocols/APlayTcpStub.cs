@@ -2159,7 +2159,21 @@ namespace Shadowrun.LocalService.Core.Protocols
                                         var changed = characterChangeResult.Changed;
                                         if (changed || characterChangeResult.ShouldSendCorrection)
                                         {
-                                            if (!changed && characterChangeResult.ShouldSendCorrection)
+                                            if (characterChangeResult.RejectedInvalidName || !IsNullOrWhiteSpace(characterChangeResult.SanitizedNameRaw))
+                                            {
+                                                _logger.Log(new
+                                                {
+                                                    ts = RequestLogger.UtcNowIso(),
+                                                    type = characterChangeResult.RejectedInvalidName ? "career-name-change-rejected" : "career-name-change-sanitized",
+                                                    peer = peer,
+                                                    careerIndex = slotIndex,
+                                                    rawName = characterChangeResult.SanitizedNameRaw,
+                                                    appliedName = characterChangeResult.SanitizedNameApplied,
+                                                    maxLength = CharacterNameValidator.MaxCharacterNameLength,
+                                                });
+                                            }
+
+                                            if (!changed && characterChangeResult.ShouldSendCorrection && !IsNullOrWhiteSpace(characterChangeResult.IgnoredPortraitNew))
                                             {
                                                 _logger.Log(new
                                                 {

@@ -14,6 +14,7 @@ using PhotonProxy.ChatAndFriends.Client.DTOs;
 using PhotonProxy.Common.ServiceCommunication;
 using SRO.Core.Compatibility.Utilities;
 using Shadowrun.LocalService.Core;
+using Shadowrun.LocalService.Core.Career;
 using Shadowrun.LocalService.Core.Http;
 using Shadowrun.LocalService.Core.Persistence;
 using Shadowrun.LocalService.Core.Protocols;
@@ -245,6 +246,7 @@ internal static class SocialPresenceRegression
                     roster = (GetChannelParticipantsResponse)alice.Request(new GetChannelParticipantsRequest { ChannelName = "Global" });
                     Assert(roster.Participants.Count == 1, "Closing a socket removes its channel membership.");
                     ValidatePartyHubFollowCleanup(port, sessions, connectedAccounts);
+                    RunCharacterNameGuardChecks(options, logger, store);
                 }
             }
             finally
@@ -305,6 +307,78 @@ internal static class SocialPresenceRegression
         var deadline = DateTime.UtcNow.AddSeconds(4);
         while (IsOnline(accountId) && DateTime.UtcNow < deadline) Thread.Sleep(10);
         Assert(!IsOnline(accountId), context);
+    }
+
+    private static void RunCharacterNameGuardChecks(LocalServiceOptions options, RequestLogger logger, LocalUserStore store)
+    {
+        Assert(CharacterNameValidator.MaxCharacterNameLength == 18, "MaxCharacterNameLength must be 18.");
+        Assert(CharacterNameValidator.SanitizeForMutation("StreetRunner") == "StreetRunner", "Valid <=18 char name preserved.");
+        Assert(CharacterNameValidator.SanitizeForMutation("ABCDEFGHIJKLMNOPQR12345") == "ABCDEFGHIJKLMNOPQR", "23-char name truncated to 18.");
+        Assert(CharacterNameValidator.SanitizeForMutation("Seventeen Char   X12345") == "Seventeen Char   X", "Exact 18-char truncation check.");
+        Assert(CharacterNameValidator.SanitizeForMutation("Seventeen Char   ") == "Seventeen Char", "Trailing spaces trimmed.");
+        Assert(CharacterNameValidator.SanitizeForMutation("12345678901234567  XYZ") == "12345678901234567", "Trailing whitespace trimmed after truncation.");
+        Assert(CharacterNameValidator.SanitizeForMutation("[FF0000]Neo;\"{}\n\t[-]") == "FF0000Neo-", "Disallowed JSON/NGUI/delimiter/control chars stripped.");
+        Assert(CharacterNameValidator.SanitizeForMutation("\"[]{} ;\n\t\r\b") == string.Empty, "All-disallowed input returns empty string.");
+
+        var legacyIdentity = Guid.NewGuid().ToString();
+        var legacyName = "LegacyTwentyThreeCharNm";
+        Assert(legacyName.Length == 23, "Test legacy name is 23 chars.");
+        var legacySlot = store.GetOrCreateCareer(legacyIdentity, 0, true);
+        legacySlot.PendingPersistenceCreation = false;
+        legacySlot.IsOccupied = true;
+        legacySlot.CharacterIdentifier = legacyIdentity + ":0";
+        legacySlot.CharacterName = legacyName;
+        store.UpsertCareer(legacyIdentity, legacySlot);
+        var reloaded = store.GetOrCreateCareer(legacyIdentity, 0, false);
+        Assert(reloaded != null && reloaded.CharacterName == legacyName, "Persisted 23-char name reloads intact without truncation.");
+
+        var playerInfo = store.GetPlayerInfo(legacyIdentity, "SRO");
+        Assert(playerInfo != null && playerInfo.ContainsKey("CharacterName") && playerInfo["CharacterName"] == legacyName, "PlayerInfo sync preserves existing 23-char name.");
+
+        var aplay = new APlayTcpStub(options, logger, store, new ExpiringSessionIdentityMap());
+        var method = typeof(APlayTcpStub).GetMethod("TryApplyCharacterChangeCollectionToSlot", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(method != null, "TryApplyCharacterChangeCollectionToSlot method found.");
+
+        var newSlot = new CareerSlot
+        {
+            Index = 1,
+            PendingPersistenceCreation = true,
+            CharacterName = "NewRunner",
+            EquippedItems = new Dictionary<string, CareerSlot.EquippedSlotState>(StringComparer.OrdinalIgnoreCase),
+        };
+        var args = new object[] { "{\"NameChange\":{\"OldName\":\"NewRunner\",\"NewName\":\"[FF0000]ABCDEFGHIJKLMNOPQRSTU\"}}", newSlot, null };
+        var applied = (bool)method.Invoke(aplay, args);
+        var resultObj = args[2];
+        var shouldCorrectProp = resultObj.GetType().GetField("ShouldSendCorrection");
+        var rejectedProp = resultObj.GetType().GetField("RejectedInvalidName");
+        Assert(applied && newSlot.CharacterName == "FF0000ABCDEFGHIJKL", "New career name sanitized and truncated to 18 chars (got: " + newSlot.CharacterName + ").");
+        Assert((bool)shouldCorrectProp.GetValue(resultObj) && !(bool)rejectedProp.GetValue(resultObj), "Sanitized name sets ShouldSendCorrection=true, RejectedInvalidName=false.");
+
+        var existingSlot = new CareerSlot
+        {
+            Index = 2,
+            PendingPersistenceCreation = false,
+            IsOccupied = true,
+            CharacterName = legacyName,
+            EquippedItems = new Dictionary<string, CareerSlot.EquippedSlotState>(StringComparer.OrdinalIgnoreCase),
+        };
+        args = new object[] { "{\"SkinTextureIndexChange\":{\"NewIndex\":\"2\"}}", existingSlot, null };
+        method.Invoke(aplay, args);
+        Assert(existingSlot.CharacterName == legacyName && existingSlot.SkinTextureIndex == 2, "Non-name change preserves existing 23-char name.");
+
+        args = new object[] { "{\"NameChange\":{\"OldName\":\"" + legacyName + "\",\"NewName\":\"" + legacyName + "\"},\"SkinTextureIndexChange\":{\"NewIndex\":\"3\"}}", existingSlot, null };
+        method.Invoke(aplay, args);
+        Assert(existingSlot.CharacterName == legacyName && existingSlot.SkinTextureIndex == 3, "Echoing existing 23-char name unchanged preserves it.");
+
+        args = new object[] { "{\"NameChange\":{\"OldName\":\"" + legacyName + "\",\"NewName\":\"RenamedRunner1234567890\"}}", existingSlot, null };
+        method.Invoke(aplay, args);
+        Assert(existingSlot.CharacterName == "RenamedRunner12345", "Renaming existing career caps new name at 18 chars.");
+
+        args = new object[] { "{\"NameChange\":{\"OldName\":\"RenamedRunner12345\",\"NewName\":\"\\\"[]{} ;\\n\"}}", existingSlot, null };
+        method.Invoke(aplay, args);
+        resultObj = args[2];
+        Assert(existingSlot.CharacterName == "RenamedRunner12345", "All-disallowed rename preserves previous name.");
+        Assert((bool)rejectedProp.GetValue(resultObj) && (bool)shouldCorrectProp.GetValue(resultObj), "All-disallowed rename flags rejection and correction.");
     }
 
     private static void ValidatePartyHubFollowCleanup(int port, ExpiringSessionIdentityMap sessions, List<Guid> connectedAccounts)
