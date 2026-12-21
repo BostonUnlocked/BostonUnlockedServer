@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using Shadowrun.LocalService.Core.Career;
 using Shadowrun.LocalService.Core.Metagameplay;
 using Shadowrun.LocalService.Core.Persistence;
 using Shadowrun.LocalService.Core.Protocols;
@@ -827,9 +828,13 @@ namespace Shadowrun.LocalService.Core.Http
             }
 
             var characterName = GetString(body, "characterName");
-            if (!IsNullOrWhiteSpace(characterName))
+            if (characterName != null && !string.Equals(slot.CharacterName, characterName, StringComparison.Ordinal))
             {
-                slot.CharacterName = characterName.Trim();
+                var sanitizedName = CharacterNameValidator.SanitizeForMutation(characterName);
+                if (!IsNullOrWhiteSpace(sanitizedName))
+                {
+                    slot.CharacterName = sanitizedName;
+                }
             }
 
             if (body.Contains("bodytype") && body["bodytype"] != null)

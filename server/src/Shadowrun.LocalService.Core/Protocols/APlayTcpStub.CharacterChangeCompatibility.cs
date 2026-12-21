@@ -18,6 +18,9 @@ namespace Shadowrun.LocalService.Core.Protocols
             public bool ShouldSendCorrection;
             public string IgnoredPortraitOld;
             public string IgnoredPortraitNew;
+            public string SanitizedNameRaw;
+            public string SanitizedNameApplied;
+            public bool RejectedInvalidName;
         }
 
         private static PlayerCharacterSnapshot BuildPlayerCharacterSnapshotForSlot(string characterIdentifier, string characterName, CareerSlot slot)
@@ -211,13 +214,45 @@ namespace Shadowrun.LocalService.Core.Protocols
                 slot.EquippedItems = new Dictionary<string, CareerSlot.EquippedSlotState>(StringComparer.OrdinalIgnoreCase);
             }
 
-            var newName = parsedChange != null
+            var rawNewName = parsedChange != null
                 ? GetStringValue(GetDictValue(parsedChange, "NameChange"), "NewName")
                 : ExtractJsonStringValue(rawMessage, "NewName");
-            if (!IsNullOrWhiteSpace(newName) && !string.Equals(slot.CharacterName, newName, StringComparison.Ordinal))
+            if (rawNewName != null)
             {
-                slot.CharacterName = newName;
-                applyResult.Changed = true;
+                if (!slot.PendingPersistenceCreation && string.Equals(slot.CharacterName, rawNewName, StringComparison.Ordinal))
+                {
+                    // Preserve already-persisted legacy names (including >18 chars) when echoed unchanged.
+                }
+                else
+                {
+                    var sanitizedName = CharacterNameValidator.SanitizeForMutation(rawNewName);
+                    if (IsNullOrWhiteSpace(sanitizedName))
+                    {
+                        if (IsNullOrWhiteSpace(slot.CharacterName))
+                        {
+                            slot.CharacterName = "NewRunner";
+                            applyResult.Changed = true;
+                        }
+                        applyResult.RejectedInvalidName = true;
+                        applyResult.SanitizedNameRaw = rawNewName;
+                        applyResult.SanitizedNameApplied = slot.CharacterName;
+                        applyResult.ShouldSendCorrection = true;
+                    }
+                    else
+                    {
+                        if (!string.Equals(rawNewName, sanitizedName, StringComparison.Ordinal))
+                        {
+                            applyResult.SanitizedNameRaw = rawNewName;
+                            applyResult.SanitizedNameApplied = sanitizedName;
+                            applyResult.ShouldSendCorrection = true;
+                        }
+                        if (!string.Equals(slot.CharacterName, sanitizedName, StringComparison.Ordinal))
+                        {
+                            slot.CharacterName = sanitizedName;
+                            applyResult.Changed = true;
+                        }
+                    }
+                }
             }
 
             if (!slot.IsOccupied)
