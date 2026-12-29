@@ -1041,6 +1041,11 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         private bool IsChatCommandAuthorized(Guid accountId)
         {
+            if (_commandService != null)
+            {
+                return _commandService.IsChatAdminAuthorized(accountId);
+            }
+
             return CheatAuthorizationPolicy.IsAccountAuthorized(
                 accountId,
                 _chatAdminAccountIds,
@@ -1122,6 +1127,12 @@ namespace Shadowrun.LocalService.Core.Protocols
             isValidItemCode = false;
             itemCategory = 0;
 
+            if (_commandService != null)
+            {
+                string ignoredCanonical;
+                return _commandService.TryResolveItemValidationInfo(itemCode, out isValidItemCode, out ignoredCanonical, out itemCategory);
+            }
+
             if (IsNullOrEmpty(itemCode))
             {
                 return false;
@@ -1147,6 +1158,11 @@ namespace Shadowrun.LocalService.Core.Protocols
         {
             variantExists = false;
             compatible = false;
+
+            if (_commandService != null)
+            {
+                return _commandService.TryResolveVariantCompatibility(variantId, itemCategory, out variantExists, out compatible);
+            }
 
             var data = GetOrLoadItemValidationData();
             if (data == null)
@@ -1509,6 +1525,16 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         private DeleteAccountPinIssue CreateDeleteAccountPin(Guid accountId)
         {
+            if (_commandService != null)
+            {
+                var shared = _commandService.CreateDeleteAccountPin(accountId);
+                return new DeleteAccountPinIssue
+                {
+                    Pin = shared != null ? shared.Pin : null,
+                    ExpiresUtc = shared != null ? shared.ExpiresUtc : DateTime.MinValue,
+                };
+            }
+
             var issue = new DeleteAccountPinIssue();
             if (accountId == Guid.Empty)
             {
@@ -1534,6 +1560,11 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         private bool TryConsumeDeleteAccountPin(Guid accountId, string pin, out string message)
         {
+            if (_commandService != null)
+            {
+                return _commandService.TryConsumeDeleteAccountPin(accountId, pin, out message);
+            }
+
             message = null;
             if (accountId == Guid.Empty)
             {
@@ -1576,6 +1607,13 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         private void ExecuteConfirmedAccountDeletion(Guid accountId, string identityHash, string connectionHash)
         {
+            if (_commandService != null)
+            {
+                string ignoredError;
+                _commandService.ExecuteConfirmedAccountDeletion(accountId, identityHash, connectionHash, "chat-slash", out ignoredError);
+                return;
+            }
+
             if (accountId == Guid.Empty || IsNullOrEmpty(identityHash))
             {
                 return;
@@ -1720,6 +1758,13 @@ namespace Shadowrun.LocalService.Core.Protocols
             {
                 message = "Mission id is required.";
                 return false;
+            }
+
+            if (_commandService != null)
+            {
+                var sharedRes = _commandService.SetSelfAvailableMission(context.SenderAccountId, context.ActiveCareerIndex, missionId, targetState, "chat-slash");
+                message = sharedRes != null ? sharedRes.Message : "Command failed.";
+                return sharedRes != null && sharedRes.Success;
             }
 
             MainCampaignMissionPlan plan;

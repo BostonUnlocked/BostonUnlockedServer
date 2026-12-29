@@ -77,10 +77,15 @@ namespace Shadowrun.LocalService.Core.Http
                 }
                 var name = line.Substring(0, colon).Trim();
                 var value = line.Substring(colon + 1).Trim();
-                if (!headers.ContainsKey(name))
+                if (headers.ContainsKey(name))
                 {
-                    headers[name] = value;
+                    if (IsSecuritySensitiveHeader(name))
+                    {
+                        throw new InvalidOperationException("Duplicate security-sensitive HTTP header: " + name);
+                    }
+                    continue;
                 }
+                headers[name] = value;
             }
 
             int contentLength = 0;
@@ -137,6 +142,20 @@ namespace Shadowrun.LocalService.Core.Http
                 Headers = headers,
                 BodyBytes = bodyBytes,
             };
+        }
+
+        private static bool IsSecuritySensitiveHeader(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+
+            return string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "X-Gateway-Auth-Secret", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "X-Gateway-Steam-OpenId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Content-Length", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Cookie", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void ReadExact(NetworkStream stream, byte[] buffer, int offset, int count)

@@ -29,6 +29,7 @@ public sealed partial class PhotonProxyTcpStub : ISocialRuntimeBridge
     private readonly CharacterStatePushBroker _characterStatePushBroker;
     private readonly HubPresenceRegistry _hubPresenceRegistry;
     private readonly AccountConnectionTerminator _accountConnectionTerminator;
+    private readonly ServerCommandService _commandService;
 
     private readonly ClientSerializer _serializer = new ClientSerializer();
     private static readonly long AuthenticationTimeoutTicks = 10 * Stopwatch.Frequency;
@@ -75,10 +76,15 @@ public sealed partial class PhotonProxyTcpStub : ISocialRuntimeBridge
         _chatAdminAccountIds = CheatAuthorizationPolicy.LoadChatAdminAccountIds(options, LogAdminEvent);
         _chatAdminOpenMode = CheatAuthorizationPolicy.ResolveAdminOpenMode(_chatAdminAccountIds);
         _chatCommands = BuildChatCommandMap();
-        if (commandService != null)
-        {
-            commandService.AttachSocialRuntime(this);
-        }
+        _commandService = commandService ?? new ServerCommandService(
+            _options,
+            _logger,
+            _userStore,
+            _sessionIdentityMap,
+            _characterStatePushBroker,
+            _hubPresenceRegistry,
+            _accountConnectionTerminator);
+        _commandService.AttachSocialRuntime(this);
         if (_userStore != null)
         {
             _userStore.PlayerInfoChanged += NotifyPlayerInfoChanged;
@@ -765,8 +771,14 @@ public sealed class CharacterStatePushBroker
 {
     public static readonly CharacterStatePushBroker Shared = new CharacterStatePushBroker();
 
+    private sealed class PendingPushEntry
+    {
+        public CharacterStatePushPaths UnscopedPaths;
+        public Dictionary<int, CharacterStatePushPaths> PathsByCareer;
+    }
+
     private readonly object _lock = new object();
-    private readonly Dictionary<Guid, CharacterStatePushPaths> _pendingByIdentity = new Dictionary<Guid, CharacterStatePushPaths>();
+    private readonly Dictionary<Guid, PendingPushEntry> _pendingByIdentity = new Dictionary<Guid, PendingPushEntry>();
 
     public void Enqueue(Guid identityGuid, CharacterStatePushPaths paths)
     {
@@ -777,19 +789,61 @@ public sealed class CharacterStatePushBroker
 
         lock (_lock)
         {
-            CharacterStatePushPaths existing;
-            if (_pendingByIdentity.TryGetValue(identityGuid, out existing))
+            PendingPushEntry entry;
+            if (!_pendingByIdentity.TryGetValue(identityGuid, out entry) || entry == null)
             {
-                _pendingByIdentity[identityGuid] = existing | paths;
+                entry = new PendingPushEntry();
+                _pendingByIdentity[identityGuid] = entry;
+            }
+            entry.UnscopedPaths |= paths;
+        }
+    }
+
+    public void EnqueueForCareer(Guid identityGuid, int careerIndex, CharacterStatePushPaths paths)
+    {
+        if (identityGuid == Guid.Empty || paths == CharacterStatePushPaths.None)
+        {
+            return;
+        }
+
+        if (careerIndex < 0)
+        {
+            Enqueue(identityGuid, paths);
+            return;
+        }
+
+        lock (_lock)
+        {
+            PendingPushEntry entry;
+            if (!_pendingByIdentity.TryGetValue(identityGuid, out entry) || entry == null)
+            {
+                entry = new PendingPushEntry();
+                _pendingByIdentity[identityGuid] = entry;
+            }
+
+            if (entry.PathsByCareer == null)
+            {
+                entry.PathsByCareer = new Dictionary<int, CharacterStatePushPaths>();
+            }
+
+            CharacterStatePushPaths existing;
+            if (entry.PathsByCareer.TryGetValue(careerIndex, out existing))
+            {
+                entry.PathsByCareer[careerIndex] = existing | paths;
             }
             else
             {
-                _pendingByIdentity[identityGuid] = paths;
+                entry.PathsByCareer[careerIndex] = paths;
             }
         }
     }
 
     public bool TryDequeue(Guid identityGuid, out CharacterStatePushPaths paths)
+    {
+        return TryDequeue(identityGuid, -1, out paths);
+    }
+
+    public bool TryDequeue(Guid identityGuid, int activeCareerIndex, out CharacterStatePushPaths paths)
     {
         paths = CharacterStatePushPaths.None;
         if (identityGuid == Guid.Empty)
@@ -799,13 +853,33 @@ public sealed class CharacterStatePushBroker
 
         lock (_lock)
         {
-            if (!_pendingByIdentity.TryGetValue(identityGuid, out paths) || paths == CharacterStatePushPaths.None)
+            PendingPushEntry entry;
+            if (!_pendingByIdentity.TryGetValue(identityGuid, out entry) || entry == null)
             {
                 return false;
             }
 
             _pendingByIdentity.Remove(identityGuid);
-            return true;
+
+            var resolved = entry.UnscopedPaths;
+            if (entry.PathsByCareer != null)
+            {
+                foreach (var kvp in entry.PathsByCareer)
+                {
+                    if (activeCareerIndex < 0 || kvp.Key == activeCareerIndex)
+                    {
+                        resolved |= kvp.Value;
+                    }
+                    else if (kvp.Value != CharacterStatePushPaths.None)
+                    {
+                        // Target switched active career before flush: only refresh CareerSummaries.
+                        resolved |= CharacterStatePushPaths.CareerSummaries;
+                    }
+                }
+            }
+
+            paths = resolved;
+            return paths != CharacterStatePushPaths.None;
         }
     }
 }

@@ -175,6 +175,7 @@ namespace Shadowrun.LocalService.Core.Http
                     for (var i = 0; i < removeKeys.Count; i++)
                     {
                         _sessionToIdentity.Remove(removeKeys[i]);
+                        _sessionToAuthMethod.Remove(removeKeys[i]);
                     }
 
                     return removeKeys.Count;

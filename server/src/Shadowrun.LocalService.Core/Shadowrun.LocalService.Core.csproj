@@ -180,6 +180,9 @@
     <Compile Include="Coupons\HonoredCouponCodes.cs" />
     <Compile Include="Commands\ISocialRuntimeBridge.cs" />
     <Compile Include="Commands\ServerCommandService.cs" />
+    <Compile Include="Commands\ServerCommandService.Player.cs" />
+    <Compile Include="Commands\ServerCommandService.Admin.cs" />
+    <Compile Include="Commands\ServerCommandService.Catalogs.cs" />
     <Compile Include="LocalServiceOptions.cs" />
     <Compile Include="Protocols\APlayTcpStub.cs" />
     <Compile Include="Protocols\APlayTcpStub.CharacterChangeCompatibility.cs" />

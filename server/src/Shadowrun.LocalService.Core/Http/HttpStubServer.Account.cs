@@ -655,26 +655,7 @@ namespace Shadowrun.LocalService.Core.Http
 
         private SessionAuthMethod ResolveSteamSessionAuthMethod(HttpRequest request, string remoteEndpoint)
         {
-            if (request == null)
-            {
-                return SessionAuthMethod.LegacySteamTicket;
-            }
-
-            var configuredSecret = _options != null ? _options.GatewayAuthSecret : null;
-            if (!IsNullOrWhiteSpace(configuredSecret))
-            {
-                var providedSecret = request.GetHeader("X-Gateway-Auth-Secret");
-                if (!IsNullOrWhiteSpace(providedSecret) && ConstantTimeEquals(configuredSecret.Trim(), providedSecret.Trim()))
-                {
-                    return SessionAuthMethod.WebGatewaySteamOpenId;
-                }
-
-                return SessionAuthMethod.LegacySteamTicket;
-            }
-
-            var marker = request.GetHeader("X-Gateway-Steam-OpenId");
-            if (string.Equals(marker != null ? marker.Trim() : string.Empty, "1", StringComparison.Ordinal)
-                && IsLoopbackRemoteEndpoint(remoteEndpoint))
+            if (HasValidGatewayAuthSecret(request))
             {
                 return SessionAuthMethod.WebGatewaySteamOpenId;
             }
@@ -682,40 +663,46 @@ namespace Shadowrun.LocalService.Core.Http
             return SessionAuthMethod.LegacySteamTicket;
         }
 
-        private static bool IsLoopbackRemoteEndpoint(string remoteEndpoint)
+        private bool HasValidGatewayAuthSecret(HttpRequest request)
         {
-            var host = ExtractPeerAddressKey(remoteEndpoint);
-            if (IsNullOrWhiteSpace(host))
+            if (request == null)
             {
                 return false;
             }
 
-            return string.Equals(host, "127.0.0.1", StringComparison.Ordinal)
-                || string.Equals(host, "::1", StringComparison.Ordinal)
-                || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
+            var configuredSecret = _options != null ? _options.GatewayAuthSecret : null;
+            if (string.IsNullOrEmpty(configuredSecret))
+            {
+                return false;
+            }
+
+            var providedSecret = request.GetHeader("X-Gateway-Auth-Secret");
+            if (string.IsNullOrEmpty(providedSecret))
+            {
+                return false;
+            }
+
+            return ConstantTimeEqualsSha256(configuredSecret, providedSecret);
         }
 
-        private static bool ConstantTimeEquals(string a, string b)
+        private static bool ConstantTimeEqualsSha256(string a, string b)
         {
             if (a == null || b == null)
             {
                 return false;
             }
 
-            var ba = Encoding.UTF8.GetBytes(a);
-            var bb = Encoding.UTF8.GetBytes(b);
-            if (ba.Length != bb.Length)
+            using (var sha = SHA256.Create())
             {
-                return false;
+                var ha = sha.ComputeHash(Encoding.UTF8.GetBytes(a));
+                var hb = sha.ComputeHash(Encoding.UTF8.GetBytes(b));
+                var diff = 0;
+                for (var i = 0; i < ha.Length; i++)
+                {
+                    diff |= ha[i] ^ hb[i];
+                }
+                return diff == 0;
             }
-
-            var diff = 0;
-            for (var i = 0; i < ba.Length; i++)
-            {
-                diff |= ba[i] ^ bb[i];
-            }
-
-            return diff == 0;
         }
 
         private static int GetAuthFailureStatusCode(string message, int fallback)

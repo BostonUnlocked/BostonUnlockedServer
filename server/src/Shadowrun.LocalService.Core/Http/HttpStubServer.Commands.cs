@@ -2,7 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Threading;
+using System.Text;
 using Cliffhanger.SRO.ServerClientCommons.Metagameplay;
 using Shadowrun.LocalService.Core.Commands;
 using Shadowrun.LocalService.Core.Persistence;
@@ -12,10 +12,13 @@ namespace Shadowrun.LocalService.Core.Http
     public sealed partial class HttpStubServer
     {
         private const string CommandApiPrefix = "/CommandSystem/Api/v1/";
-        private const int MaxAuthFailuresPerMinute = 20;
+        private const int MaxUnauthFailuresPerMinute = 20;
+        private const int MaxAdminForbiddenPerMinute = 20;
+        private const int MaxRateLimitBuckets = 4096;
 
         private readonly object _commandAuthRateLimitLock = new object();
-        private readonly Dictionary<string, List<DateTime>> _commandAuthFailuresByPeer = new Dictionary<string, List<DateTime>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<DateTime>> _commandUnauthFailuresByPeer = new Dictionary<string, List<DateTime>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<Guid, List<DateTime>> _commandAdminForbiddenByAccount = new Dictionary<Guid, List<DateTime>>();
 
         private HttpResponse TryServeCommandSystem(HttpRequest request, string remoteEndpoint)
         {
@@ -41,25 +44,28 @@ namespace Shadowrun.LocalService.Core.Http
                 });
             }
 
-            var peerKey = ExtractPeerAddressKey(remoteEndpoint);
-            if (IsCommandAuthRateLimited(peerKey))
-            {
-                return NoStoreJsonResponse(429, new Dictionary<string, object>
-                {
-                    { "ok", false },
-                    { "code", "TooManyRequests" },
-                    { "message", "Too many authentication failures. Please wait a minute and try again." },
-                });
-            }
+            var peerKey = ResolveCommandRateLimitPeerKey(request, remoteEndpoint);
+            var relative = normalizedPath.Substring(CommandApiPrefix.Length);
+            var method = request.Method ?? "GET";
 
-            // Require Authorization: Bearer <SessionHash> header (never query params).
+            // Authenticate first so unauthenticated traffic from a shared proxy/NAT cannot lock out valid sessions.
             string sessionHash;
             Guid callerAccountId;
             SessionAuthMethod authMethod;
             string authError;
             if (!TryAuthenticateCommandRequest(request, out sessionHash, out callerAccountId, out authMethod, out authError))
             {
-                RecordCommandAuthFailure(peerKey);
+                if (IsPeerUnauthRateLimited(peerKey))
+                {
+                    return NoStoreJsonResponse(429, new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "code", "TooManyRequests" },
+                        { "message", "Too many authentication failures. Please wait a minute and try again." },
+                    });
+                }
+
+                RecordPeerUnauthFailure(peerKey);
                 LogCommandAuthDenied(remoteEndpoint, normalizedPath, Guid.Empty, SessionAuthMethod.Unknown, authError);
                 return NoStoreJsonResponse(401, new Dictionary<string, object>
                 {
@@ -69,18 +75,7 @@ namespace Shadowrun.LocalService.Core.Http
                 });
             }
 
-            var relative = normalizedPath.Substring(CommandApiPrefix.Length);
-            var method = request.Method ?? "GET";
-
-            // Common & Player endpoints (any valid authenticated session)
-            if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(relative, "Capabilities", StringComparison.OrdinalIgnoreCase))
-            {
-                var caps = _commandService.GetCapabilities(callerAccountId, authMethod);
-                caps["ok"] = true;
-                return NoStoreJsonResponse(200, caps);
-            }
-
+            // Allow any valid in-memory session to revoke itself via Logout.
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(relative, "Auth/Logout", StringComparison.OrdinalIgnoreCase))
             {
@@ -92,10 +87,49 @@ namespace Shadowrun.LocalService.Core.Http
                 });
             }
 
+            // All other CommandSystem endpoints (Capabilities, Player/*, Admin/*) strictly require a credential-verified session.
+            if (!ServerCommandService.IsCredentialVerifiedSession(authMethod))
+            {
+                if (IsAccountForbiddenRateLimited(callerAccountId))
+                {
+                    return NoStoreJsonResponse(429, new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "code", "TooManyRequests" },
+                        { "message", "Too many authorization failures. Please wait a minute and try again." },
+                    });
+                }
+
+                RecordAccountForbiddenFailure(callerAccountId);
+                const string unverifiedReason = "Command API requires a credential-verified session (Cliffhanger login or WebGateway Steam OpenID).";
+                LogCommandAuthDenied(remoteEndpoint, normalizedPath, callerAccountId, authMethod, unverifiedReason);
+                return NoStoreJsonResponse(403, new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "code", "Forbidden" },
+                    { "message", unverifiedReason },
+                });
+            }
+
+            // Common & Player endpoints (credential-verified session)
+            if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(relative, "Capabilities", StringComparison.OrdinalIgnoreCase))
+            {
+                var caps = _commandService.GetCapabilities(callerAccountId, authMethod);
+                caps["ok"] = true;
+                return NoStoreJsonResponse(200, caps);
+            }
+
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(relative, "Player/BugReport", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                {
+                    return parseError;
+                }
+
                 var message = GetString(body, "message");
                 var channel = GetString(body, "channel");
                 var contextNote = GetString(body, "contextNote");
@@ -106,7 +140,13 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(relative, "Player/AccountName", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                {
+                    return parseError;
+                }
+
                 var displayName = GetString(body, "displayName");
                 var result = _commandService.SetAccountDisplayName(callerAccountId, displayName, "http-ui");
                 return BuildCommandActionResponse(result);
@@ -115,8 +155,20 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(relative, "Player/ResetSkills", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
-                var careerIndex = TryGetOptionalInt(body, "careerIndex");
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, true, out body, out parseError))
+                {
+                    return parseError;
+                }
+
+                int? careerIndex;
+                string intError;
+                if (!TryReadStrictOptionalInt(body, "careerIndex", out careerIndex, out intError))
+                {
+                    return BadRequestJson(intError);
+                }
+
                 string ignoredDenyReason;
                 var bypassCooldown = _commandService.IsHttpAdminAuthorized(callerAccountId, authMethod, out ignoredDenyReason);
                 var result = _commandService.ResetOwnSkills(callerAccountId, careerIndex, bypassCooldown, "http-ui");
@@ -140,7 +192,13 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(relative, "Player/DeleteAccount/Confirm", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                {
+                    return parseError;
+                }
+
                 var pin = GetString(body, "pin");
                 string pinError;
                 if (!_commandService.TryConsumeDeleteAccountPin(callerAccountId, pin, out pinError))
@@ -154,33 +212,42 @@ namespace Shadowrun.LocalService.Core.Http
                 }
 
                 var identityHash = callerAccountId.ToString("D");
-                var commandService = _commandService;
-                ThreadPool.QueueUserWorkItem(delegate
+                string deleteError;
+                var deleted = _commandService.ExecuteConfirmedAccountDeletion(callerAccountId, identityHash, string.Empty, "http-ui", out deleteError);
+                if (!deleted)
                 {
-                    try
+                    return NoStoreJsonResponse(500, new Dictionary<string, object>
                     {
-                        Thread.Sleep(150);
-                        commandService.ExecuteConfirmedAccountDeletion(callerAccountId, identityHash, string.Empty, "http-ui");
-                    }
-                    catch
-                    {
-                    }
-                });
+                        { "ok", false },
+                        { "code", "AccountDeletionFailed" },
+                        { "message", !IsNullOrWhiteSpace(deleteError) ? deleteError : "Failed to delete account." },
+                    });
+                }
 
                 return NoStoreJsonResponse(200, new Dictionary<string, object>
                 {
                     { "ok", true },
-                    { "message", "Account deletion confirmed. Your account is being deleted and all active sessions will be disconnected." },
+                    { "message", "Account deletion completed. All active sessions have been disconnected." },
                 });
             }
 
-            // Admin endpoints — strictly fail-closed credential-verified admin check.
+            // Admin endpoints — strictly fail-closed credential-verified admin check, rate-limited per account.
             if (StartsWith(relative, "Admin/"))
             {
                 string denyReason;
                 if (!_commandService.IsHttpAdminAuthorized(callerAccountId, authMethod, out denyReason))
                 {
-                    RecordCommandAuthFailure(peerKey);
+                    if (IsAccountForbiddenRateLimited(callerAccountId))
+                    {
+                        return NoStoreJsonResponse(429, new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "code", "TooManyRequests" },
+                            { "message", "Too many forbidden admin requests. Please wait a minute and try again." },
+                        });
+                    }
+
+                    RecordAccountForbiddenFailure(callerAccountId);
                     LogCommandAuthDenied(remoteEndpoint, normalizedPath, callerAccountId, authMethod, denyReason);
                     return NoStoreJsonResponse(403, new Dictionary<string, object>
                     {
@@ -214,7 +281,13 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(adminRelative, "Announce", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                {
+                    return parseError;
+                }
+
                 var message = GetString(body, "message");
                 var result = _commandService.BroadcastAnnouncement(callerAccountId, message, "http-ui");
                 return BuildCommandActionResponse(result);
@@ -224,8 +297,20 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(adminRelative, "Self/SetMission", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
-                var careerIndex = TryGetOptionalInt(body, "careerIndex");
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                {
+                    return parseError;
+                }
+
+                int? careerIndex;
+                string intError;
+                if (!TryReadStrictOptionalInt(body, "careerIndex", out careerIndex, out intError))
+                {
+                    return BadRequestJson(intError);
+                }
+
                 var missionId = GetString(body, "missionId");
                 var stateText = GetString(body, "state");
 
@@ -242,12 +327,7 @@ namespace Shadowrun.LocalService.Core.Http
                     }
                     else
                     {
-                        return NoStoreJsonResponse(400, new Dictionary<string, object>
-                        {
-                            { "ok", false },
-                            { "code", "InvalidState" },
-                            { "message", "State must be 'ReadyToPlay' or 'Available'." },
-                        });
+                        return BadRequestJson("State must be 'ReadyToPlay' or 'Available'.");
                     }
                 }
 
@@ -258,12 +338,34 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(adminRelative, "Players/Search", StringComparison.OrdinalIgnoreCase))
             {
-                var body = TryParseJsonDictionary(request.BodyBytes);
+                IDictionary body;
+                HttpResponse parseError;
+                if (!TryReadJsonBody(request.BodyBytes, true, out body, out parseError))
+                {
+                    return parseError;
+                }
+
                 var query = GetString(body, "query");
-                var includeOffline = TryGetOptionalBool(body, "includeOffline", true);
-                var limit = TryGetOptionalInt(body, "limit") ?? 30;
-                var offset = TryGetOptionalInt(body, "offset") ?? 0;
-                var searchResult = _commandService.SearchPlayers(callerAccountId, query, includeOffline, limit, offset);
+                bool includeOffline;
+                string boolError;
+                if (!TryReadStrictOptionalBool(body, "includeOffline", true, out includeOffline, out boolError))
+                {
+                    return BadRequestJson(boolError);
+                }
+
+                int? limit;
+                int? offset;
+                string intError;
+                if (!TryReadStrictOptionalInt(body, "limit", out limit, out intError))
+                {
+                    return BadRequestJson(intError);
+                }
+                if (!TryReadStrictOptionalInt(body, "offset", out offset, out intError))
+                {
+                    return BadRequestJson(intError);
+                }
+
+                var searchResult = _commandService.SearchPlayers(callerAccountId, query, includeOffline, limit ?? 30, offset ?? 0);
                 searchResult["ok"] = true;
                 return NoStoreJsonResponse(200, searchResult);
             }
@@ -275,12 +377,7 @@ namespace Shadowrun.LocalService.Core.Http
                 Guid targetAccountId;
                 if (!TryParseGuidStrict(accountIdText, out targetAccountId))
                 {
-                    return NoStoreJsonResponse(400, new Dictionary<string, object>
-                    {
-                        { "ok", false },
-                        { "code", "InvalidAccountId" },
-                        { "message", "AccountId must be a valid GUID." },
-                    });
+                    return BadRequestJson("AccountId must be a valid GUID.");
                 }
 
                 Dictionary<string, object> detail;
@@ -302,18 +399,25 @@ namespace Shadowrun.LocalService.Core.Http
             if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(adminRelative, "Catalog/Items", StringComparison.OrdinalIgnoreCase))
             {
-                var queryParams = ParseQueryParameters(request.Query);
+                Dictionary<string, string> queryParams;
+                HttpResponse queryError;
+                if (!TryParseQueryParameters(request.Query, out queryParams, out queryError))
+                {
+                    return queryError;
+                }
+
                 string q;
                 queryParams.TryGetValue("q", out q);
                 string limitText;
                 var limit = 50;
-                if (queryParams.TryGetValue("limit", out limitText))
+                if (queryParams.TryGetValue("limit", out limitText) && !IsNullOrWhiteSpace(limitText))
                 {
                     int parsedLimit;
-                    if (int.TryParse(limitText, out parsedLimit))
+                    if (!int.TryParse(limitText.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedLimit))
                     {
-                        limit = parsedLimit;
+                        return BadRequestJson("Query parameter 'limit' must be a valid integer.");
                     }
+                    limit = parsedLimit;
                 }
 
                 var catalog = _commandService.SearchItemsCatalog(q, limit);
@@ -329,11 +433,6 @@ namespace Shadowrun.LocalService.Core.Http
                 return NoStoreJsonResponse(200, catalog);
             }
 
-            // Target account & career mutations:
-            // POST Admin/Accounts/{accountId}/CareerSlots
-            // POST Admin/Accounts/{accountId}/Careers/{careerIndex}/Balance
-            // POST Admin/Accounts/{accountId}/Careers/{careerIndex}/ResetSkills
-            // POST Admin/Accounts/{accountId}/Careers/{careerIndex}/AddItem
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
                 && StartsWith(adminRelative, "Accounts/"))
             {
@@ -351,27 +450,27 @@ namespace Shadowrun.LocalService.Core.Http
                 Guid targetAccountId;
                 if (!TryParseGuidStrict(segments[0], out targetAccountId))
                 {
-                    return NoStoreJsonResponse(400, new Dictionary<string, object>
-                    {
-                        { "ok", false },
-                        { "code", "InvalidAccountId" },
-                        { "message", "AccountId must be a valid GUID." },
-                    });
+                    return BadRequestJson("AccountId must be a valid GUID.");
                 }
-
-                var body = TryParseJsonDictionary(request.BodyBytes);
 
                 if (segments.Length == 2 && string.Equals(segments[1], "CareerSlots", StringComparison.OrdinalIgnoreCase))
                 {
-                    var slotLimit = TryGetOptionalInt(body, "slotLimit");
+                    IDictionary body;
+                    HttpResponse parseError;
+                    if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                    {
+                        return parseError;
+                    }
+
+                    int? slotLimit;
+                    string intError;
+                    if (!TryReadStrictOptionalInt(body, "slotLimit", out slotLimit, out intError))
+                    {
+                        return BadRequestJson(intError);
+                    }
                     if (!slotLimit.HasValue)
                     {
-                        return NoStoreJsonResponse(400, new Dictionary<string, object>
-                        {
-                            { "ok", false },
-                            { "code", "InvalidRequest" },
-                            { "message", "slotLimit integer is required." },
-                        });
+                        return BadRequestJson("slotLimit integer is required.");
                     }
 
                     var result = _commandService.SetAccountCareerSlots(callerAccountId, targetAccountId, slotLimit.Value, "http-ui");
@@ -383,19 +482,31 @@ namespace Shadowrun.LocalService.Core.Http
                     int careerIndex;
                     if (!int.TryParse(segments[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out careerIndex) || careerIndex < 0)
                     {
-                        return NoStoreJsonResponse(400, new Dictionary<string, object>
-                        {
-                            { "ok", false },
-                            { "code", "InvalidCareerIndex" },
-                            { "message", "careerIndex must be a non-negative integer." },
-                        });
+                        return BadRequestJson("careerIndex must be a non-negative integer.");
                     }
 
                     var action = segments[3];
                     if (string.Equals(action, "Balance", StringComparison.OrdinalIgnoreCase))
                     {
-                        var karma = TryGetOptionalInt(body, "karma");
-                        var nuyen = TryGetOptionalInt(body, "nuyen");
+                        IDictionary body;
+                        HttpResponse parseError;
+                        if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                        {
+                            return parseError;
+                        }
+
+                        int? karma;
+                        int? nuyen;
+                        string intError;
+                        if (!TryReadStrictOptionalInt(body, "karma", out karma, out intError))
+                        {
+                            return BadRequestJson(intError);
+                        }
+                        if (!TryReadStrictOptionalInt(body, "nuyen", out nuyen, out intError))
+                        {
+                            return BadRequestJson(intError);
+                        }
+
                         var result = _commandService.SetCharacterBalance(callerAccountId, targetAccountId, careerIndex, karma, nuyen, "http-ui");
                         return BuildCommandActionResponse(result);
                     }
@@ -408,10 +519,27 @@ namespace Shadowrun.LocalService.Core.Http
 
                     if (string.Equals(action, "AddItem", StringComparison.OrdinalIgnoreCase))
                     {
+                        IDictionary body;
+                        HttpResponse parseError;
+                        if (!TryReadJsonBody(request.BodyBytes, false, out body, out parseError))
+                        {
+                            return parseError;
+                        }
+
                         var itemCode = GetString(body, "itemCode");
-                        var variant = TryGetOptionalInt(body, "variant");
-                        var count = TryGetOptionalInt(body, "count") ?? 1;
-                        var result = _commandService.AddCharacterItem(callerAccountId, targetAccountId, careerIndex, itemCode, variant, count, "http-ui");
+                        int? variant;
+                        int? count;
+                        string intError;
+                        if (!TryReadStrictOptionalInt(body, "variant", out variant, out intError))
+                        {
+                            return BadRequestJson(intError);
+                        }
+                        if (!TryReadStrictOptionalInt(body, "count", out count, out intError))
+                        {
+                            return BadRequestJson(intError);
+                        }
+
+                        var result = _commandService.AddCharacterItem(callerAccountId, targetAccountId, careerIndex, itemCode, variant, count ?? 1, "http-ui");
                         return BuildCommandActionResponse(result);
                     }
                 }
@@ -452,9 +580,10 @@ namespace Shadowrun.LocalService.Core.Http
             }
 
             sessionHash = trimmed.Substring(bearerPrefix.Length).Trim();
-            if (IsNullOrWhiteSpace(sessionHash))
+            Guid parsedSessionGuid;
+            if (!TryParseGuidStrict(sessionHash, out parsedSessionGuid))
             {
-                error = "Empty Bearer token.";
+                error = "Invalid session token format.";
                 return false;
             }
 
@@ -473,16 +602,7 @@ namespace Shadowrun.LocalService.Core.Http
                 authMethod = SessionAuthMethod.Unknown;
             }
 
-            if (!resolved && _userStore != null)
-            {
-                if (_userStore.TryGetIdentityForSession(sessionHash, out identityHash) && !IsNullOrWhiteSpace(identityHash))
-                {
-                    resolved = true;
-                    // Persisted legacy session without in-memory auth provenance -> Unknown (allowed for Player endpoints, rejected for Admin endpoints).
-                    authMethod = SessionAuthMethod.Unknown;
-                }
-            }
-
+            // Do not fall back to unexpiring sessions.json (unknown auth provenance).
             if (!resolved || !TryParseGuidStrict(identityHash, out callerAccountId))
             {
                 error = "Session is invalid or expired. Please sign in again.";
@@ -524,7 +644,25 @@ namespace Shadowrun.LocalService.Core.Http
             }
         }
 
-        private bool IsCommandAuthRateLimited(string peerKey)
+        private string ResolveCommandRateLimitPeerKey(HttpRequest request, string remoteEndpoint)
+        {
+            if (HasValidGatewayAuthSecret(request))
+            {
+                var xff = request.GetHeader("X-Forwarded-For");
+                if (!IsNullOrWhiteSpace(xff))
+                {
+                    var parts = xff.Split(',');
+                    if (parts.Length > 0 && !IsNullOrWhiteSpace(parts[0]))
+                    {
+                        return parts[0].Trim();
+                    }
+                }
+            }
+
+            return ExtractPeerAddressKey(remoteEndpoint);
+        }
+
+        private bool IsPeerUnauthRateLimited(string peerKey)
         {
             if (IsNullOrWhiteSpace(peerKey))
             {
@@ -535,17 +673,23 @@ namespace Shadowrun.LocalService.Core.Http
             lock (_commandAuthRateLimitLock)
             {
                 List<DateTime> hits;
-                if (!_commandAuthFailuresByPeer.TryGetValue(peerKey, out hits) || hits == null)
+                if (!_commandUnauthFailuresByPeer.TryGetValue(peerKey, out hits) || hits == null)
                 {
                     return false;
                 }
 
                 PruneOldTimestamps(hits, cutoff);
-                return hits.Count >= MaxAuthFailuresPerMinute;
+                if (hits.Count == 0)
+                {
+                    _commandUnauthFailuresByPeer.Remove(peerKey);
+                    return false;
+                }
+
+                return hits.Count >= MaxUnauthFailuresPerMinute;
             }
         }
 
-        private void RecordCommandAuthFailure(string peerKey)
+        private void RecordPeerUnauthFailure(string peerKey)
         {
             if (IsNullOrWhiteSpace(peerKey))
             {
@@ -556,15 +700,104 @@ namespace Shadowrun.LocalService.Core.Http
             var cutoff = now.AddMinutes(-1);
             lock (_commandAuthRateLimitLock)
             {
+                if (_commandUnauthFailuresByPeer.Count >= MaxRateLimitBuckets && !_commandUnauthFailuresByPeer.ContainsKey(peerKey))
+                {
+                    PruneDictionaryBuckets(_commandUnauthFailuresByPeer, cutoff, MaxRateLimitBuckets);
+                }
+
                 List<DateTime> hits;
-                if (!_commandAuthFailuresByPeer.TryGetValue(peerKey, out hits) || hits == null)
+                if (!_commandUnauthFailuresByPeer.TryGetValue(peerKey, out hits) || hits == null)
                 {
                     hits = new List<DateTime>();
-                    _commandAuthFailuresByPeer[peerKey] = hits;
+                    _commandUnauthFailuresByPeer[peerKey] = hits;
                 }
 
                 PruneOldTimestamps(hits, cutoff);
                 hits.Add(now);
+            }
+        }
+
+        private bool IsAccountForbiddenRateLimited(Guid accountId)
+        {
+            if (accountId == Guid.Empty)
+            {
+                return false;
+            }
+
+            var cutoff = DateTime.UtcNow.AddMinutes(-1);
+            lock (_commandAuthRateLimitLock)
+            {
+                List<DateTime> hits;
+                if (!_commandAdminForbiddenByAccount.TryGetValue(accountId, out hits) || hits == null)
+                {
+                    return false;
+                }
+
+                PruneOldTimestamps(hits, cutoff);
+                if (hits.Count == 0)
+                {
+                    _commandAdminForbiddenByAccount.Remove(accountId);
+                    return false;
+                }
+
+                return hits.Count >= MaxAdminForbiddenPerMinute;
+            }
+        }
+
+        private void RecordAccountForbiddenFailure(Guid accountId)
+        {
+            if (accountId == Guid.Empty)
+            {
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            var cutoff = now.AddMinutes(-1);
+            lock (_commandAuthRateLimitLock)
+            {
+                if (_commandAdminForbiddenByAccount.Count >= MaxRateLimitBuckets && !_commandAdminForbiddenByAccount.ContainsKey(accountId))
+                {
+                    PruneDictionaryBuckets(_commandAdminForbiddenByAccount, cutoff, MaxRateLimitBuckets);
+                }
+
+                List<DateTime> hits;
+                if (!_commandAdminForbiddenByAccount.TryGetValue(accountId, out hits) || hits == null)
+                {
+                    hits = new List<DateTime>();
+                    _commandAdminForbiddenByAccount[accountId] = hits;
+                }
+
+                PruneOldTimestamps(hits, cutoff);
+                hits.Add(now);
+            }
+        }
+
+        private static void PruneDictionaryBuckets<TKey>(Dictionary<TKey, List<DateTime>> map, DateTime cutoff, int maxCapacity)
+        {
+            var emptyKeys = new List<TKey>();
+            foreach (var kvp in map)
+            {
+                var list = kvp.Value;
+                if (list == null)
+                {
+                    emptyKeys.Add(kvp.Key);
+                    continue;
+                }
+                PruneOldTimestamps(list, cutoff);
+                if (list.Count == 0)
+                {
+                    emptyKeys.Add(kvp.Key);
+                }
+            }
+
+            for (var i = 0; i < emptyKeys.Count; i++)
+            {
+                map.Remove(emptyKeys[i]);
+            }
+
+            if (map.Count >= maxCapacity)
+            {
+                map.Clear();
             }
         }
 
@@ -654,7 +887,18 @@ namespace Shadowrun.LocalService.Core.Http
                 }
             }
 
-            return NoStoreJsonResponse(result.Success ? 200 : 400, payload);
+            var status = result.Success ? 200 : (result.StatusCode > 0 ? result.StatusCode : 400);
+            return NoStoreJsonResponse(status, payload);
+        }
+
+        private static HttpResponse BadRequestJson(string message)
+        {
+            return NoStoreJsonResponse(400, new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "code", "BadRequest" },
+                { "message", message ?? "Invalid request." },
+            });
         }
 
         private static HttpResponse NoStoreJsonResponse(int statusCode, object payload)
@@ -668,100 +912,180 @@ namespace Shadowrun.LocalService.Core.Http
             return response;
         }
 
-        private static int? TryGetOptionalInt(IDictionary dict, string key)
+        private static bool TryReadJsonBody(byte[] bodyBytes, bool allowEmpty, out IDictionary dict, out HttpResponse errorResponse)
         {
+            dict = null;
+            errorResponse = null;
+
+            if (bodyBytes == null || bodyBytes.Length == 0)
+            {
+                if (allowEmpty)
+                {
+                    dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    return true;
+                }
+
+                errorResponse = BadRequestJson("JSON object request body is required.");
+                return false;
+            }
+
+            var rawText = Encoding.UTF8.GetString(bodyBytes);
+            if (IsNullOrWhiteSpace(rawText))
+            {
+                if (allowEmpty)
+                {
+                    dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    return true;
+                }
+
+                errorResponse = BadRequestJson("JSON object request body is required.");
+                return false;
+            }
+
+            try
+            {
+                var parsed = Json.DeserializeObject(rawText);
+                dict = parsed as IDictionary;
+                if (dict == null)
+                {
+                    errorResponse = BadRequestJson("Request body must be a JSON object.");
+                    return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                errorResponse = BadRequestJson("Malformed JSON request body.");
+                return false;
+            }
+        }
+
+        private static bool TryReadStrictOptionalInt(IDictionary dict, string key, out int? value, out string error)
+        {
+            value = null;
+            error = null;
+
             if (dict == null || IsNullOrWhiteSpace(key) || !dict.Contains(key))
             {
-                return null;
+                return true;
             }
 
             var raw = dict[key];
             if (raw == null)
             {
-                return null;
+                return true;
             }
 
-            if (raw is int) return (int)raw;
+            if (raw is int)
+            {
+                value = (int)raw;
+                return true;
+            }
+
             if (raw is long)
             {
                 var l = (long)raw;
-                if (l >= int.MinValue && l <= int.MaxValue) return (int)l;
-                return null;
+                if (l < int.MinValue || l > int.MaxValue)
+                {
+                    error = "Field '" + key + "' is out of 32-bit integer range.";
+                    return false;
+                }
+                value = (int)l;
+                return true;
             }
-            if (raw is double)
-            {
-                var d = (double)raw;
-                if (d >= int.MinValue && d <= int.MaxValue) return (int)d;
-                return null;
-            }
+
             if (raw is decimal)
             {
                 var dec = (decimal)raw;
-                if (dec >= int.MinValue && dec <= int.MaxValue) return (int)dec;
-                return null;
-            }
-            var str = raw as string;
-            int parsed;
-            if (!IsNullOrWhiteSpace(str) && int.TryParse(str.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
-            {
-                return parsed;
+                if (dec < int.MinValue || dec > int.MaxValue || Math.Truncate(dec) != dec)
+                {
+                    error = "Field '" + key + "' must be an integer.";
+                    return false;
+                }
+                value = (int)dec;
+                return true;
             }
 
-            return null;
+            if (raw is double)
+            {
+                var d = (double)raw;
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < int.MinValue || d > int.MaxValue || Math.Floor(d) != d)
+                {
+                    error = "Field '" + key + "' must be an integer.";
+                    return false;
+                }
+                value = (int)d;
+                return true;
+            }
+
+            error = "Field '" + key + "' must be an integer.";
+            return false;
         }
 
-        private static bool TryGetOptionalBool(IDictionary dict, string key, bool defaultValue)
+        private static bool TryReadStrictOptionalBool(IDictionary dict, string key, bool defaultValue, out bool value, out string error)
         {
+            value = defaultValue;
+            error = null;
+
             if (dict == null || IsNullOrWhiteSpace(key) || !dict.Contains(key))
             {
-                return defaultValue;
+                return true;
             }
 
             var raw = dict[key];
             if (raw == null)
             {
-                return defaultValue;
+                return true;
             }
 
-            if (raw is bool) return (bool)raw;
-            var str = raw as string;
-            bool parsed;
-            if (!IsNullOrWhiteSpace(str) && bool.TryParse(str.Trim(), out parsed))
+            if (raw is bool)
             {
-                return parsed;
+                value = (bool)raw;
+                return true;
             }
 
-            return defaultValue;
+            error = "Field '" + key + "' must be a boolean.";
+            return false;
         }
 
-        private static Dictionary<string, string> ParseQueryParameters(string query)
+        private static bool TryParseQueryParameters(string query, out Dictionary<string, string> result, out HttpResponse errorResponse)
         {
-            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            errorResponse = null;
+
             if (IsNullOrWhiteSpace(query))
             {
-                return result;
+                return true;
             }
 
-            var trimmed = query.StartsWith("?", StringComparison.Ordinal) ? query.Substring(1) : query;
-            var pairs = trimmed.Split('&');
-            for (var i = 0; i < pairs.Length; i++)
+            try
             {
-                var pair = pairs[i];
-                if (IsNullOrWhiteSpace(pair)) continue;
-                var eq = pair.IndexOf('=');
-                if (eq < 0)
+                var trimmed = query.StartsWith("?", StringComparison.Ordinal) ? query.Substring(1) : query;
+                var pairs = trimmed.Split('&');
+                for (var i = 0; i < pairs.Length; i++)
                 {
-                    result[Uri.UnescapeDataString(pair.Replace('+', ' '))] = string.Empty;
+                    var pair = pairs[i];
+                    if (IsNullOrWhiteSpace(pair)) continue;
+                    var eq = pair.IndexOf('=');
+                    if (eq < 0)
+                    {
+                        result[Uri.UnescapeDataString(pair.Replace('+', ' '))] = string.Empty;
+                    }
+                    else
+                    {
+                        var key = Uri.UnescapeDataString(pair.Substring(0, eq).Replace('+', ' '));
+                        var val = Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
+                        result[key] = val;
+                    }
                 }
-                else
-                {
-                    var key = Uri.UnescapeDataString(pair.Substring(0, eq).Replace('+', ' '));
-                    var val = Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
-                    result[key] = val;
-                }
+                return true;
             }
-
-            return result;
+            catch (UriFormatException)
+            {
+                errorResponse = BadRequestJson("Invalid URL-encoded query parameter.");
+                return false;
+            }
         }
 
         private static bool TryParseGuidStrict(string value, out Guid parsed)

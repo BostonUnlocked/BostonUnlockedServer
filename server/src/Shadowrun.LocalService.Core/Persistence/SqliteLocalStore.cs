@@ -858,6 +858,62 @@ namespace Shadowrun.LocalService.Core.Persistence
             return changed;
         }
 
+        public bool AccountExists(string identityHash)
+        {
+            if (!IsEnabled || !IsGuidish(identityHash))
+            {
+                return false;
+            }
+
+            try
+            {
+                var normalized = NormalizeGuidish(identityHash);
+                using (var connection = OpenConnection())
+                using (var command = CreateCommand(connection, null, "SELECT 1 FROM accounts WHERE identity_hash = @identityHash LIMIT 1;"))
+                {
+                    AddParameter(command, "@identityHash", normalized);
+                    var result = command.ExecuteScalar();
+                    return result != null && result != DBNull.Value;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public List<KeyValuePair<string, string>> ListAccountJsonRows()
+        {
+            var rows = new List<KeyValuePair<string, string>>();
+            if (!IsEnabled)
+            {
+                return rows;
+            }
+
+            try
+            {
+                using (var connection = OpenConnection())
+                using (var command = CreateCommand(connection, null, "SELECT identity_hash, account_json FROM accounts;"))
+                using (var reader = command.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        var identityHash = reader.IsDBNull(0) ? null : reader.GetString(0);
+                        var accountJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+                        if (IsGuidish(identityHash) && !string.IsNullOrEmpty(accountJson))
+                        {
+                            rows.Add(new KeyValuePair<string, string>(NormalizeGuidish(identityHash), accountJson));
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return rows;
+        }
+
         public IDictionary LoadAccountStoreNoThrow()
         {
             if (!IsEnabled)
