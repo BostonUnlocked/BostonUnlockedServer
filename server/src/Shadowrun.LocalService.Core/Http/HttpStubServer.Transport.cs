@@ -134,6 +134,7 @@ namespace Shadowrun.LocalService.Core.Http
                 Host = host,
                 UserAgent = userAgent,
                 ContentType = contentType,
+                Headers = headers,
                 BodyBytes = bodyBytes,
             };
         }
@@ -192,6 +193,16 @@ namespace Shadowrun.LocalService.Core.Http
             {
                 headers.Append("Content-Type: ").Append(response.ContentType).Append("\r\n");
             }
+            if (response.ExtraHeaders != null)
+            {
+                foreach (var kvp in response.ExtraHeaders)
+                {
+                    if (!string.IsNullOrEmpty(kvp.Key) && kvp.Value != null)
+                    {
+                        headers.Append(kvp.Key).Append(": ").Append(kvp.Value).Append("\r\n");
+                    }
+                }
+            }
             headers.Append("\r\n");
 
             var headerBytes = Encoding.ASCII.GetBytes(statusLine + headers);
@@ -235,7 +246,19 @@ namespace Shadowrun.LocalService.Core.Http
             public string Host;
             public string UserAgent;
             public string ContentType;
+            public Dictionary<string, string> Headers;
             public byte[] BodyBytes;
+
+            public string GetHeader(string name)
+            {
+                if (Headers == null || string.IsNullOrEmpty(name))
+                {
+                    return null;
+                }
+
+                string value;
+                return Headers.TryGetValue(name, out value) ? value : null;
+            }
         }
 
         private sealed class HttpResponse
@@ -243,6 +266,7 @@ namespace Shadowrun.LocalService.Core.Http
             public int StatusCode;
             public string ReasonPhrase;
             public string ContentType;
+            public Dictionary<string, string> ExtraHeaders;
             public byte[] BodyBytes;
             public string BodyFilePath;
         }

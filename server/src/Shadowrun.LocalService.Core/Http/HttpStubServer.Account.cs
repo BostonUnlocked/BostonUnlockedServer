@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using SRO.Core.Compatibility.Utilities;
+using Shadowrun.LocalService.Core.Persistence;
 using Shadowrun.LocalService.Core.Protocols;
 
 namespace Shadowrun.LocalService.Core.Http
@@ -13,6 +14,23 @@ namespace Shadowrun.LocalService.Core.Http
     {
         private HttpResponse TryServeAccount(string path, byte[] bodyBytes, string remoteEndpoint)
         {
+            return TryServeAccountRequest(new HttpRequest
+            {
+                Method = "POST",
+                Path = path,
+                BodyBytes = bodyBytes ?? new byte[0],
+            }, remoteEndpoint);
+        }
+
+        private HttpResponse TryServeAccountRequest(HttpRequest request, string remoteEndpoint)
+        {
+            if (request == null)
+            {
+                return null;
+            }
+
+            var path = request.Path ?? "/";
+            var bodyBytes = request.BodyBytes ?? new byte[0];
             if (!StartsWith(path, "/AccountSystem/"))
             {
                 return null;
@@ -70,7 +88,8 @@ namespace Shadowrun.LocalService.Core.Http
                     });
                 }
 
-                try { _sessionIdentityMap.SetIdentityForSession(session.ToString(), identity); } catch { }
+                var steamAuthMethod = ResolveSteamSessionAuthMethod(request, remoteEndpoint);
+                SetSessionIdentityWithAuthMethod(session.ToString(), identity, steamAuthMethod);
                 return JsonResponse(200, new Dictionary<string, object>
                 {
                     { "Code", 0 },
@@ -128,7 +147,7 @@ namespace Shadowrun.LocalService.Core.Http
                 }
 
                 var session = Guid.NewGuid();
-                try { _sessionIdentityMap.SetIdentityForSession(session.ToString(), identity); } catch { }
+                SetSessionIdentityWithAuthMethod(session.ToString(), identity, SessionAuthMethod.CliffhangerPassword);
 
                 return JsonResponse(200, new Dictionary<string, object>
                 {
@@ -613,6 +632,90 @@ namespace Shadowrun.LocalService.Core.Http
                 { "offlineStub", true },
                 { "path", path },
             });
+        }
+
+        private void SetSessionIdentityWithAuthMethod(string sessionHash, string identityHash, SessionAuthMethod authMethod)
+        {
+            try
+            {
+                var metaMap = _sessionIdentityMap as ISessionAuthMetadataMap;
+                if (metaMap != null)
+                {
+                    metaMap.SetIdentityForSession(sessionHash, identityHash, authMethod);
+                }
+                else if (_sessionIdentityMap != null)
+                {
+                    _sessionIdentityMap.SetIdentityForSession(sessionHash, identityHash);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private SessionAuthMethod ResolveSteamSessionAuthMethod(HttpRequest request, string remoteEndpoint)
+        {
+            if (request == null)
+            {
+                return SessionAuthMethod.LegacySteamTicket;
+            }
+
+            var configuredSecret = _options != null ? _options.GatewayAuthSecret : null;
+            if (!IsNullOrWhiteSpace(configuredSecret))
+            {
+                var providedSecret = request.GetHeader("X-Gateway-Auth-Secret");
+                if (!IsNullOrWhiteSpace(providedSecret) && ConstantTimeEquals(configuredSecret.Trim(), providedSecret.Trim()))
+                {
+                    return SessionAuthMethod.WebGatewaySteamOpenId;
+                }
+
+                return SessionAuthMethod.LegacySteamTicket;
+            }
+
+            var marker = request.GetHeader("X-Gateway-Steam-OpenId");
+            if (string.Equals(marker != null ? marker.Trim() : string.Empty, "1", StringComparison.Ordinal)
+                && IsLoopbackRemoteEndpoint(remoteEndpoint))
+            {
+                return SessionAuthMethod.WebGatewaySteamOpenId;
+            }
+
+            return SessionAuthMethod.LegacySteamTicket;
+        }
+
+        private static bool IsLoopbackRemoteEndpoint(string remoteEndpoint)
+        {
+            var host = ExtractPeerAddressKey(remoteEndpoint);
+            if (IsNullOrWhiteSpace(host))
+            {
+                return false;
+            }
+
+            return string.Equals(host, "127.0.0.1", StringComparison.Ordinal)
+                || string.Equals(host, "::1", StringComparison.Ordinal)
+                || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ConstantTimeEquals(string a, string b)
+        {
+            if (a == null || b == null)
+            {
+                return false;
+            }
+
+            var ba = Encoding.UTF8.GetBytes(a);
+            var bb = Encoding.UTF8.GetBytes(b);
+            if (ba.Length != bb.Length)
+            {
+                return false;
+            }
+
+            var diff = 0;
+            for (var i = 0; i < ba.Length; i++)
+            {
+                diff |= ba[i] ^ bb[i];
+            }
+
+            return diff == 0;
         }
 
         private static int GetAuthFailureStatusCode(string message, int fallback)

@@ -19,6 +19,12 @@ namespace Shadowrun.LocalService.Core.Protocols
             90051,
         };
 
+        internal sealed class ChatAdminConfigLoadResult
+        {
+            public HashSet<Guid> AdminAccountIds;
+            public bool LoadSucceeded;
+        }
+
         internal static bool IsAccountAuthorized(Guid accountId, HashSet<Guid> adminAccountIds, bool adminOpenMode)
         {
             if (adminOpenMode)
@@ -29,6 +35,26 @@ namespace Shadowrun.LocalService.Core.Protocols
             return accountId != Guid.Empty
                 && adminAccountIds != null
                 && adminAccountIds.Contains(accountId);
+        }
+
+        internal static bool IsHttpAdminAuthorized(Guid accountId, ChatAdminConfigLoadResult config, bool allowInsecureOpenMode)
+        {
+            if (accountId == Guid.Empty || config == null || !config.LoadSucceeded)
+            {
+                return false;
+            }
+
+            if (config.AdminAccountIds != null && config.AdminAccountIds.Contains(accountId))
+            {
+                return true;
+            }
+
+            if (allowInsecureOpenMode && (config.AdminAccountIds == null || config.AdminAccountIds.Count == 0))
+            {
+                return true;
+            }
+
+            return false;
         }
 
             internal static bool ResolveAdminOpenMode(HashSet<Guid> adminAccountIds)
@@ -64,10 +90,21 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         internal static HashSet<Guid> LoadChatAdminAccountIds(LocalServiceOptions options, Action<object> logAdminEvent)
         {
+            var loaded = LoadChatAdminConfig(options, logAdminEvent);
+            return loaded != null && loaded.AdminAccountIds != null ? loaded.AdminAccountIds : new HashSet<Guid>();
+        }
+
+        internal static ChatAdminConfigLoadResult LoadChatAdminConfig(LocalServiceOptions options, Action<object> logAdminEvent)
+        {
             var result = new HashSet<Guid>();
+            var loadResult = new ChatAdminConfigLoadResult
+            {
+                AdminAccountIds = result,
+                LoadSucceeded = false,
+            };
             if (options == null)
             {
-                return result;
+                return loadResult;
             }
 
             var path = options.ChatAdminConfigPath;
@@ -79,7 +116,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                 }
                 else
                 {
-                    return result;
+                    return loadResult;
                 }
             }
 
@@ -101,7 +138,8 @@ namespace Shadowrun.LocalService.Core.Protocols
                         action = "created-placeholder",
                         path = path,
                     });
-                    return result;
+                    loadResult.LoadSucceeded = true;
+                    return loadResult;
                 }
 
                 var json = File.ReadAllText(path);
@@ -115,7 +153,8 @@ namespace Shadowrun.LocalService.Core.Protocols
                         action = "rewrote-empty-placeholder",
                         path = path,
                     });
-                    return result;
+                    loadResult.LoadSucceeded = true;
+                    return loadResult;
                 }
 
                 var serializer = new JavaScriptSerializer();
@@ -158,6 +197,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                     }
                 }
 
+                loadResult.LoadSucceeded = true;
                 TryLog(logAdminEvent, new
                 {
                     ts = RequestLogger.UtcNowIso(),
@@ -169,6 +209,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             }
             catch (Exception ex)
             {
+                loadResult.LoadSucceeded = false;
                 TryLog(logAdminEvent, new
                 {
                     ts = RequestLogger.UtcNowIso(),
@@ -179,7 +220,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                 });
             }
 
-            return result;
+            return loadResult;
         }
 
         private static bool TryParseGuid(string value, out Guid parsed)

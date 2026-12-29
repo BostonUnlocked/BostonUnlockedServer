@@ -95,6 +95,106 @@ namespace Shadowrun.LocalService.Core.Persistence
             return _accountStore != null ? _accountStore.GetOrCreateIdentityHash() : null;
         }
 
+        public bool AccountExists(string identityHash)
+        {
+            if (!IsGuidish(identityHash))
+            {
+                return false;
+            }
+
+            var normalized = NormalizeGuidish(identityHash);
+            lock (_lock)
+            {
+                var store = LoadAccountStoreNoThrow(false);
+                var accounts = GetDict(store, AccountStoreAccountsKey);
+                if (accounts == null)
+                {
+                    return false;
+                }
+
+                return accounts.Contains(normalized) && accounts[normalized] is IDictionary;
+            }
+        }
+
+        public List<AccountCommandSnapshot> ListAccountCommandSnapshots()
+        {
+            var results = new List<AccountCommandSnapshot>();
+            lock (_lock)
+            {
+                var store = LoadAccountStoreNoThrow(false);
+                var accounts = GetDict(store, AccountStoreAccountsKey);
+                if (accounts == null)
+                {
+                    return results;
+                }
+
+                foreach (DictionaryEntry entry in accounts)
+                {
+                    var id = entry.Key as string;
+                    var account = entry.Value as IDictionary;
+                    if (!IsGuidish(id) || account == null)
+                    {
+                        continue;
+                    }
+
+                    var normalizedId = NormalizeGuidish(id);
+                    var displayName = GetString(account, "DisplayName");
+                    if (IsNullOrWhiteSpace(displayName))
+                    {
+                        displayName = BuildAnonymizedDisplayName(normalizedId);
+                    }
+
+                    var lastCareerIndex = GetInt(account, "LastCareerIndex", 0);
+                    var slotLimit = NormalizeCareerSlotLimit(GetInt(account, AccountStoreCareerSlotLimitKey, DefaultCareerSlotLimit));
+                    var occupiedCareers = new List<CareerSlot>();
+
+                    var rawCareers = account.Contains("Careers") ? account["Careers"] : null;
+                    var careersArray = rawCareers as Array;
+                    var careersList = rawCareers as ArrayList;
+                    if (careersArray != null)
+                    {
+                        for (var i = 0; i < careersArray.Length; i++)
+                        {
+                            var slotDict = careersArray.GetValue(i) as IDictionary;
+                            var slot = CareerSlot.FromDictionary(slotDict);
+                            if (slot != null && slot.IsOccupied)
+                            {
+                                occupiedCareers.Add(slot);
+                            }
+                        }
+                    }
+                    else if (careersList != null)
+                    {
+                        for (var i = 0; i < careersList.Count; i++)
+                        {
+                            var slotDict = careersList[i] as IDictionary;
+                            var slot = CareerSlot.FromDictionary(slotDict);
+                            if (slot != null && slot.IsOccupied)
+                            {
+                                occupiedCareers.Add(slot);
+                            }
+                        }
+                    }
+
+                    occupiedCareers.Sort(delegate (CareerSlot left, CareerSlot right)
+                    {
+                        return left.Index.CompareTo(right.Index);
+                    });
+
+                    results.Add(new AccountCommandSnapshot
+                    {
+                        IdentityHash = normalizedId,
+                        DisplayName = displayName,
+                        LastCareerIndex = lastCareerIndex,
+                        CareerSlotLimit = slotLimit,
+                        OccupiedCareers = occupiedCareers,
+                    });
+                }
+            }
+
+            return results;
+        }
+
         public string[] ListAccountIdentitiesForDebug()
         {
             lock (_lock)
@@ -536,6 +636,11 @@ namespace Shadowrun.LocalService.Core.Persistence
             {
                 _sessionStore.SetIdentityForSession(sessionHash, identityHash);
             }
+        }
+
+        public bool RemoveSession(string sessionHash)
+        {
+            return _sessionStore != null && _sessionStore.RemoveSession(sessionHash);
         }
 
         public int RemoveSessionsForIdentity(string identityHash)
@@ -1161,6 +1266,15 @@ namespace Shadowrun.LocalService.Core.Persistence
         {
             return value == null || value.Trim().Length == 0;
         }
+    }
+
+    public sealed class AccountCommandSnapshot
+    {
+        public string IdentityHash;
+        public string DisplayName;
+        public int LastCareerIndex;
+        public int CareerSlotLimit;
+        public List<CareerSlot> OccupiedCareers;
     }
 
     public sealed class OccupiedCareerReference

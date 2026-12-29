@@ -4,6 +4,7 @@ using System.Reflection;
 using System.ServiceProcess;
 using System.Threading;
 using Shadowrun.LocalService.Core;
+using Shadowrun.LocalService.Core.Commands;
 using Shadowrun.LocalService.Core.Http;
 using Shadowrun.LocalService.Core.Protocols;
 using Shadowrun.LocalService.Core.Persistence;
@@ -22,6 +23,11 @@ namespace Shadowrun.LocalService.Host
 				if (options.EnableDebugApi)
 				{
 					Console.Error.WriteLine("[localservice-cs] '--enable-debug-api' is strictly forbidden in Windows Service / production mode.");
+					return 2;
+				}
+				if (options.AllowInsecureOpenAdminApi)
+				{
+					Console.Error.WriteLine("[localservice-cs] '--allow-insecure-open-admin' is strictly forbidden in Windows Service / production mode.");
 					return 2;
 				}
 				if (Environment.UserInteractive)
@@ -150,6 +156,8 @@ namespace Shadowrun.LocalService.Host
 			var enableDebugApi = false;
 			var debugApiPort = 18080;
 			string debugApiToken = null;
+			string gatewayAuthSecret = null;
+			var allowInsecureOpenAdminApi = false;
 			var useSqlite = true;
 			var migrateJsonToSqlite = false;
 			string sqliteDbPath = null;
@@ -198,6 +206,16 @@ namespace Shadowrun.LocalService.Host
 				if (string.Equals(arg, "--debug-api-token", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
 				{
 					debugApiToken = args[++i];
+					continue;
+				}
+				if (string.Equals(arg, "--gateway-auth-secret", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+				{
+					gatewayAuthSecret = args[++i];
+					continue;
+				}
+				if (string.Equals(arg, "--allow-insecure-open-admin", StringComparison.OrdinalIgnoreCase))
+				{
+					allowInsecureOpenAdminApi = true;
 					continue;
 				}
 				if (string.Equals(arg, "--migrate-json-to-sqlite", StringComparison.OrdinalIgnoreCase))
@@ -260,6 +278,11 @@ namespace Shadowrun.LocalService.Host
 			options.EnableDebugApi = enableDebugApi;
 			options.DebugApiPort = debugApiPort;
 			options.DebugApiToken = debugApiToken;
+			if (!string.IsNullOrEmpty(gatewayAuthSecret))
+			{
+				options.GatewayAuthSecret = gatewayAuthSecret;
+			}
+			options.AllowInsecureOpenAdminApi = allowInsecureOpenAdminApi;
 			options.UseSqlite = useSqlite;
 			options.MigrateJsonToSqlite = migrateJsonToSqlite;
 			if (!string.IsNullOrEmpty(sqliteDbPath))
@@ -290,6 +313,7 @@ namespace Shadowrun.LocalService.Host
 			if (_options != null)
 			{
 				_options.EnableDebugApi = false;
+				_options.AllowInsecureOpenAdminApi = false;
 			}
 			_runtime = new LocalServiceRuntime(_options, false);
 			_runtime.Start();
@@ -450,9 +474,10 @@ namespace Shadowrun.LocalService.Host
 			var accountConnectionTerminator = new AccountConnectionTerminator();
 			var debugApiEnabled = _writeConsole && _options.EnableDebugApi;
 			var activeMissionDebugRegistry = debugApiEnabled ? new ActiveMissionDebugRegistry() : null;
-			var httpServer = new HttpStubServer(_options, _logger, userStore, sessionIdentityMap, null, hubPresenceRegistry);
+			var commandService = new ServerCommandService(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator);
+			var httpServer = new HttpStubServer(_options, _logger, userStore, sessionIdentityMap, null, hubPresenceRegistry, null, commandService);
 			var aplayStub = new APlayTcpStub(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator, activeMissionDebugRegistry);
-			var photonStub = new PhotonProxyTcpStub(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator);
+			var photonStub = new PhotonProxyTcpStub(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator, commandService);
 			var debugHttpServer = debugApiEnabled
 				? new LocalDebugHttpServer(_options, _logger, userStore, activeMissionDebugRegistry, characterStatePushBroker)
 				: null;

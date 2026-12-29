@@ -3,11 +3,12 @@ using System.Collections.Generic;
 
 namespace Shadowrun.LocalService.Core.Persistence
 {
-    public sealed class ExpiringSessionIdentityMap : ISessionIdentityMap
+    public sealed class ExpiringSessionIdentityMap : ISessionIdentityMap, ISessionAuthMetadataMap
     {
         private sealed class Entry
         {
             public string IdentityHash;
+            public SessionAuthMethod AuthMethod;
             public DateTime ExpiresUtc;
             public DateTime LastSeenUtc;
         }
@@ -42,6 +43,11 @@ namespace Shadowrun.LocalService.Core.Persistence
 
         public void SetIdentityForSession(string sessionHash, string identityHash)
         {
+            SetIdentityForSession(sessionHash, identityHash, SessionAuthMethod.Unknown);
+        }
+
+        public void SetIdentityForSession(string sessionHash, string identityHash, SessionAuthMethod authMethod)
+        {
             if (IsNullOrWhiteSpace(sessionHash) || IsNullOrWhiteSpace(identityHash))
             {
                 return;
@@ -57,6 +63,7 @@ namespace Shadowrun.LocalService.Core.Persistence
                 _sessionToIdentity[sessionHash] = new Entry
                 {
                     IdentityHash = identityHash,
+                    AuthMethod = authMethod,
                     LastSeenUtc = now,
                     ExpiresUtc = now.Add(_ttl),
                 };
@@ -65,7 +72,14 @@ namespace Shadowrun.LocalService.Core.Persistence
 
         public bool TryGetIdentityForSession(string sessionHash, out string identityHash)
         {
+            SessionAuthMethod ignoredAuthMethod;
+            return TryGetSessionInfo(sessionHash, out identityHash, out ignoredAuthMethod);
+        }
+
+        public bool TryGetSessionInfo(string sessionHash, out string identityHash, out SessionAuthMethod authMethod)
+        {
             identityHash = null;
+            authMethod = SessionAuthMethod.Unknown;
             if (IsNullOrWhiteSpace(sessionHash))
             {
                 return false;
@@ -94,7 +108,22 @@ namespace Shadowrun.LocalService.Core.Persistence
                 entry.LastSeenUtc = now;
                 entry.ExpiresUtc = now.Add(_ttl);
                 identityHash = entry.IdentityHash;
+                authMethod = entry.AuthMethod;
                 return !IsNullOrWhiteSpace(identityHash);
+            }
+        }
+
+        public bool RemoveSession(string sessionHash)
+        {
+            if (IsNullOrWhiteSpace(sessionHash))
+            {
+                return false;
+            }
+
+            var normalizedSession = NormalizeGuidish(sessionHash);
+            lock (_lock)
+            {
+                return _sessionToIdentity.Remove(normalizedSession);
             }
         }
 

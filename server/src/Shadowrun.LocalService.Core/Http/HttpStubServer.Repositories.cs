@@ -84,35 +84,72 @@ namespace Shadowrun.LocalService.Core.Http
             }
         }
 
-        private sealed class InMemorySessionIdentityMap : ISessionIdentityMap
+        private sealed class InMemorySessionIdentityMap : ISessionIdentityMap, ISessionAuthMetadataMap
         {
             private readonly object _lock = new object();
             private readonly Dictionary<string, string> _sessionToIdentity = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, SessionAuthMethod> _sessionToAuthMethod = new Dictionary<string, SessionAuthMethod>(StringComparer.OrdinalIgnoreCase);
 
             public void SetIdentityForSession(string sessionHash, string identityHash)
+            {
+                SetIdentityForSession(sessionHash, identityHash, SessionAuthMethod.Unknown);
+            }
+
+            public void SetIdentityForSession(string sessionHash, string identityHash, SessionAuthMethod authMethod)
             {
                 if (IsNullOrWhiteSpace(sessionHash) || IsNullOrWhiteSpace(identityHash))
                 {
                     return;
                 }
 
+                var normSession = NormalizeGuidish(sessionHash);
+                var normIdentity = NormalizeGuidish(identityHash);
                 lock (_lock)
                 {
-                    _sessionToIdentity[NormalizeGuidish(sessionHash)] = NormalizeGuidish(identityHash);
+                    _sessionToIdentity[normSession] = normIdentity;
+                    _sessionToAuthMethod[normSession] = authMethod;
                 }
             }
 
             public bool TryGetIdentityForSession(string sessionHash, out string identityHash)
             {
+                SessionAuthMethod ignored;
+                return TryGetSessionInfo(sessionHash, out identityHash, out ignored);
+            }
+
+            public bool TryGetSessionInfo(string sessionHash, out string identityHash, out SessionAuthMethod authMethod)
+            {
                 identityHash = null;
+                authMethod = SessionAuthMethod.Unknown;
                 if (IsNullOrWhiteSpace(sessionHash))
                 {
                     return false;
                 }
 
+                var normSession = NormalizeGuidish(sessionHash);
                 lock (_lock)
                 {
-                    return _sessionToIdentity.TryGetValue(NormalizeGuidish(sessionHash), out identityHash);
+                    if (!_sessionToIdentity.TryGetValue(normSession, out identityHash))
+                    {
+                        return false;
+                    }
+                    _sessionToAuthMethod.TryGetValue(normSession, out authMethod);
+                    return true;
+                }
+            }
+
+            public bool RemoveSession(string sessionHash)
+            {
+                if (IsNullOrWhiteSpace(sessionHash))
+                {
+                    return false;
+                }
+
+                var normSession = NormalizeGuidish(sessionHash);
+                lock (_lock)
+                {
+                    _sessionToAuthMethod.Remove(normSession);
+                    return _sessionToIdentity.Remove(normSession);
                 }
             }
 

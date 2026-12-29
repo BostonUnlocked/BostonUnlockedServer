@@ -149,6 +149,7 @@
     <Compile Include="Persistence\FriendsStore.cs" />
     <Compile Include="Persistence\SqliteLocalStore.cs" />
     <Compile Include="Persistence\ISessionIdentityMap.cs" />
+    <Compile Include="Persistence\SessionAuthMethod.cs" />
     <Compile Include="Persistence\ExpiringSessionIdentityMap.cs" />
     <Compile Include="Metagameplay\MetagameplayAvailabilityEvaluator.cs" />
     <Compile Include="Metagameplay\EffectiveUnlockResolver.cs" />
@@ -166,6 +167,7 @@
     <Compile Include="Metagameplay\PortedShopInventoryService.cs" />
     <Compile Include="Metagameplay\PortedSkillPurchaseService.cs" />
     <Compile Include="Http\HttpStubServer.Account.cs" />
+    <Compile Include="Http\HttpStubServer.Commands.cs" />
     <Compile Include="Http\HttpStubServer.cs" />
     <Compile Include="Http\HttpStubServer.Coupon.cs" />
     <Compile Include="Http\HttpStubServer.Repositories.cs" />
@@ -176,6 +178,8 @@
     <Compile Include="Email\ResendPasswordResetEmailSender.cs" />
     <Compile Include="Email\PasswordResetService.cs" />
     <Compile Include="Coupons\HonoredCouponCodes.cs" />
+    <Compile Include="Commands\ISocialRuntimeBridge.cs" />
+    <Compile Include="Commands\ServerCommandService.cs" />
     <Compile Include="LocalServiceOptions.cs" />
     <Compile Include="Protocols\APlayTcpStub.cs" />
     <Compile Include="Protocols\APlayTcpStub.CharacterChangeCompatibility.cs" />

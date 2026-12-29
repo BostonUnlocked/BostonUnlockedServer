@@ -9,11 +9,12 @@ using System.Text;
 using System.Threading;
 using PhotonProxy.ChatAndFriends.Client.DTOs;
 using PhotonProxy.Common.ServiceCommunication;
+using Shadowrun.LocalService.Core.Commands;
 using Shadowrun.LocalService.Core.Persistence;
 
 namespace Shadowrun.LocalService.Core.Protocols
 {
-public sealed partial class PhotonProxyTcpStub
+public sealed partial class PhotonProxyTcpStub : ISocialRuntimeBridge
 {
     private readonly LocalServiceOptions _options;
     private readonly RequestLogger _logger;
@@ -53,6 +54,11 @@ public sealed partial class PhotonProxyTcpStub
     }
 
     public PhotonProxyTcpStub(LocalServiceOptions options, RequestLogger logger, LocalUserStore userStore, ISessionIdentityMap sessionIdentityMap, CharacterStatePushBroker characterStatePushBroker, HubPresenceRegistry hubPresenceRegistry, AccountConnectionTerminator accountConnectionTerminator)
+        : this(options, logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator, null)
+    {
+    }
+
+    public PhotonProxyTcpStub(LocalServiceOptions options, RequestLogger logger, LocalUserStore userStore, ISessionIdentityMap sessionIdentityMap, CharacterStatePushBroker characterStatePushBroker, HubPresenceRegistry hubPresenceRegistry, AccountConnectionTerminator accountConnectionTerminator, ServerCommandService commandService)
     {
         _options = options;
         _logger = logger;
@@ -69,10 +75,44 @@ public sealed partial class PhotonProxyTcpStub
         _chatAdminAccountIds = CheatAuthorizationPolicy.LoadChatAdminAccountIds(options, LogAdminEvent);
         _chatAdminOpenMode = CheatAuthorizationPolicy.ResolveAdminOpenMode(_chatAdminAccountIds);
         _chatCommands = BuildChatCommandMap();
+        if (commandService != null)
+        {
+            commandService.AttachSocialRuntime(this);
+        }
         if (_userStore != null)
         {
             _userStore.PlayerInfoChanged += NotifyPlayerInfoChanged;
         }
+    }
+
+    public bool IsAccountOnline(Guid accountId)
+    {
+        return _chatAndFriends != null && _chatAndFriends.IsAccountOnline(accountId);
+    }
+
+    public int GetOnlineAccountCount()
+    {
+        return _chatAndFriends != null ? _chatAndFriends.GetOnlineAccountCount() : 0;
+    }
+
+    public Guid[] GetOnlineAccountIds()
+    {
+        return _chatAndFriends != null ? (_chatAndFriends.GetOnlineAccountIds() ?? new Guid[0]) : new Guid[0];
+    }
+
+    public Guid[] GetGroupMemberAccountIds(Guid accountId)
+    {
+        return _chatAndFriends != null ? (_chatAndFriends.GetGroupMemberAccountIds(accountId) ?? new Guid[0]) : new Guid[0];
+    }
+
+    public int BroadcastAnnouncement(Guid senderAccountId, string formattedMessage)
+    {
+        return _chatAndFriends != null ? _chatAndFriends.BroadcastAnnouncement(senderAccountId, formattedMessage) : 0;
+    }
+
+    public int BroadcastGlobalMessage(string category, string messageId, string title, string message)
+    {
+        return _chatAndFriends != null ? _chatAndFriends.BroadcastGlobalMessage(category, messageId, title, message) : 0;
     }
 
     private void NotifyPlayerInfoChanged(Guid accountId)
