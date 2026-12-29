@@ -95,6 +95,26 @@ namespace Shadowrun.LocalService.Core.Persistence
             }
         }
 
+        public bool RemoveSession(string sessionHash)
+        {
+            if (IsNullOrWhiteSpace(sessionHash))
+            {
+                return false;
+            }
+
+            var normalized = NormalizeGuidish(sessionHash);
+            lock (_lock)
+            {
+                var sessions = LoadSessionsNoThrow();
+                if (sessions.Remove(normalized))
+                {
+                    SaveSessionsNoThrow(sessions);
+                    return true;
+                }
+                return false;
+            }
+        }
+
         public int RemoveIdentity(string identityHash)
         {
             var normalizedIdentity = NormalizeGuidish(identityHash);

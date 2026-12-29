@@ -95,6 +95,191 @@ namespace Shadowrun.LocalService.Core.Persistence
             return _accountStore != null ? _accountStore.GetOrCreateIdentityHash() : null;
         }
 
+        public static int GetDefaultCareerSlotLimit()
+        {
+            return DefaultCareerSlotLimit;
+        }
+
+        public bool AccountExists(string identityHash)
+        {
+            if (!IsGuidish(identityHash))
+            {
+                return false;
+            }
+
+            var normalized = NormalizeGuidish(identityHash);
+            if (_sqliteStore != null && _sqliteStore.IsEnabled)
+            {
+                return _sqliteStore.AccountExists(normalized);
+            }
+
+            lock (_lock)
+            {
+                var store = LoadAccountStoreNoThrow(false);
+                var accounts = GetDict(store, AccountStoreAccountsKey);
+                if (accounts == null)
+                {
+                    return false;
+                }
+
+                return accounts.Contains(normalized) && accounts[normalized] is IDictionary;
+            }
+        }
+
+        public bool TryMutateOccupiedCareer(
+            string identityHash,
+            int careerIndex,
+            Func<CareerSlot, bool> mutator,
+            out CareerSlot updatedSlot)
+        {
+            updatedSlot = null;
+            if (!IsGuidish(identityHash) || careerIndex < 0 || mutator == null)
+            {
+                return false;
+            }
+
+            var normalized = NormalizeGuidish(identityHash);
+            lock (_lock)
+            {
+                var careers = GetCareers(normalized);
+                CareerSlot found = null;
+                for (var i = 0; i < careers.Count; i++)
+                {
+                    var candidate = careers[i];
+                    if (candidate != null && candidate.IsOccupied && candidate.Index == careerIndex)
+                    {
+                        found = candidate;
+                        break;
+                    }
+                }
+
+                if (found == null)
+                {
+                    return false;
+                }
+
+                if (!mutator(found))
+                {
+                    return false;
+                }
+
+                UpsertCareer(normalized, found);
+                updatedSlot = found;
+                return true;
+            }
+        }
+
+        public List<AccountCommandSnapshot> ListAccountCommandSnapshots()
+        {
+            var results = new List<AccountCommandSnapshot>();
+
+            // SQLite fast path: query only the accounts table and deserialize JSON outside _lock.
+            if (_sqliteStore != null && _sqliteStore.IsEnabled)
+            {
+                var rows = _sqliteStore.ListAccountJsonRows();
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    var normalizedId = rows[i].Key;
+                    var rawJson = rows[i].Value;
+                    IDictionary account = null;
+                    try
+                    {
+                        account = Json.DeserializeObject(rawJson) as IDictionary;
+                    }
+                    catch
+                    {
+                        account = null;
+                    }
+
+                    var snapshot = BuildAccountCommandSnapshot(normalizedId, account);
+                    if (snapshot != null)
+                    {
+                        results.Add(snapshot);
+                    }
+                }
+
+                return results;
+            }
+
+            // Legacy JSON store fallback: snapshot account entries under _lock.
+            var rawEntries = new List<KeyValuePair<string, IDictionary>>();
+            lock (_lock)
+            {
+                var store = LoadAccountStoreNoThrow(false);
+                var accounts = GetDict(store, AccountStoreAccountsKey);
+                if (accounts != null)
+                {
+                    foreach (DictionaryEntry entry in accounts)
+                    {
+                        var id = entry.Key as string;
+                        var account = entry.Value as IDictionary;
+                        if (IsGuidish(id) && account != null)
+                        {
+                            rawEntries.Add(new KeyValuePair<string, IDictionary>(NormalizeGuidish(id), account));
+                        }
+                    }
+                }
+            }
+
+            for (var i = 0; i < rawEntries.Count; i++)
+            {
+                var snapshot = BuildAccountCommandSnapshot(rawEntries[i].Key, rawEntries[i].Value);
+                if (snapshot != null)
+                {
+                    results.Add(snapshot);
+                }
+            }
+
+            return results;
+        }
+
+        private static AccountCommandSnapshot BuildAccountCommandSnapshot(string normalizedId, IDictionary account)
+        {
+            if (IsNullOrWhiteSpace(normalizedId) || account == null)
+            {
+                return null;
+            }
+
+            var displayName = GetString(account, "DisplayName");
+            if (IsNullOrWhiteSpace(displayName))
+            {
+                displayName = BuildAnonymizedDisplayName(normalizedId);
+            }
+
+            var lastCareerIndex = GetInt(account, "LastCareerIndex", 0);
+            var slotLimit = NormalizeCareerSlotLimit(GetInt(account, AccountStoreCareerSlotLimitKey, DefaultCareerSlotLimit));
+            var occupiedCareers = new List<CareerSlot>();
+
+            var rawCareers = account.Contains("Careers") ? account["Careers"] : null;
+            var careersList = CoerceToArrayList(rawCareers);
+            if (careersList != null)
+            {
+                for (var i = 0; i < careersList.Count; i++)
+                {
+                    var slotDict = careersList[i] as IDictionary;
+                    var slot = CareerSlot.FromDictionary(slotDict);
+                    if (slot != null && slot.IsOccupied)
+                    {
+                        occupiedCareers.Add(slot);
+                    }
+                }
+            }
+
+            occupiedCareers.Sort(delegate (CareerSlot left, CareerSlot right)
+            {
+                return left.Index.CompareTo(right.Index);
+            });
+
+            return new AccountCommandSnapshot
+            {
+                IdentityHash = normalizedId,
+                DisplayName = displayName,
+                LastCareerIndex = lastCareerIndex,
+                CareerSlotLimit = slotLimit,
+                OccupiedCareers = occupiedCareers,
+            };
+        }
+
         public string[] ListAccountIdentitiesForDebug()
         {
             lock (_lock)
@@ -536,6 +721,11 @@ namespace Shadowrun.LocalService.Core.Persistence
             {
                 _sessionStore.SetIdentityForSession(sessionHash, identityHash);
             }
+        }
+
+        public bool RemoveSession(string sessionHash)
+        {
+            return _sessionStore != null && _sessionStore.RemoveSession(sessionHash);
         }
 
         public int RemoveSessionsForIdentity(string identityHash)
@@ -1161,6 +1351,15 @@ namespace Shadowrun.LocalService.Core.Persistence
         {
             return value == null || value.Trim().Length == 0;
         }
+    }
+
+    public sealed class AccountCommandSnapshot
+    {
+        public string IdentityHash;
+        public string DisplayName;
+        public int LastCareerIndex;
+        public int CareerSlotLimit;
+        public List<CareerSlot> OccupiedCareers;
     }
 
     public sealed class OccupiedCareerReference

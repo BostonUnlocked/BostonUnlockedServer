@@ -452,7 +452,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             }
 
             CharacterStatePushPaths paths;
-            if (!_characterStatePushBroker.TryDequeue(identityGuid, out paths) || paths == CharacterStatePushPaths.None)
+            if (!_characterStatePushBroker.TryDequeue(identityGuid, activeCareerIndex, out paths) || paths == CharacterStatePushPaths.None)
             {
                 return;
             }

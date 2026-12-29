@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Globalization;
+using Shadowrun.LocalService.Core.Commands;
 using Shadowrun.LocalService.Core.Email;
 using Shadowrun.LocalService.Core.Persistence;
 using Shadowrun.LocalService.Core.Protocols;
@@ -28,6 +29,7 @@ namespace Shadowrun.LocalService.Core.Http
         private readonly LocalUserStore _userStore;
         private readonly HubPresenceRegistry _hubPresenceRegistry;
         private readonly PasswordResetService _passwordResetService;
+        private readonly ServerCommandService _commandService;
         private readonly object _statusPageCacheLock = new object();
         private readonly object _missionNameCacheLock = new object();
         private string _cachedStatusPageHtml;
@@ -77,12 +79,33 @@ namespace Shadowrun.LocalService.Core.Http
             IPlayerInfoRepository playerInfoRepository,
             HubPresenceRegistry hubPresenceRegistry,
             IPasswordResetEmailSender passwordResetEmailSender)
+            : this(options, logger, userStore, sessionIdentityMap, playerInfoRepository, hubPresenceRegistry, passwordResetEmailSender, null)
+        {
+        }
+
+        public HttpStubServer(
+            LocalServiceOptions options,
+            RequestLogger logger,
+            LocalUserStore userStore,
+            ISessionIdentityMap sessionIdentityMap,
+            IPlayerInfoRepository playerInfoRepository,
+            HubPresenceRegistry hubPresenceRegistry,
+            IPasswordResetEmailSender passwordResetEmailSender,
+            ServerCommandService commandService)
         {
             _options = options;
             _logger = logger;
             _userStore = userStore ?? new LocalUserStore(options, logger);
             _sessionIdentityMap = sessionIdentityMap ?? new InMemorySessionIdentityMap();
             _hubPresenceRegistry = hubPresenceRegistry;
+            _commandService = commandService ?? new ServerCommandService(
+                _options,
+                _logger,
+                _userStore,
+                _sessionIdentityMap,
+                CharacterStatePushBroker.Shared,
+                _hubPresenceRegistry,
+                null);
 
             var emailConfig = PasswordResetEmailConfig.Load(_options, _logger);
             var emailSender = passwordResetEmailSender ?? new ResendPasswordResetEmailSender(emailConfig, _logger);
@@ -377,7 +400,7 @@ namespace Shadowrun.LocalService.Core.Http
                 return staticResponse;
             }
 
-            var accountResponse = TryServeAccount(path, request.BodyBytes ?? new byte[0], remoteEndpoint);
+            var accountResponse = TryServeAccountRequest(request, remoteEndpoint);
             if (accountResponse != null)
             {
                 return accountResponse;
@@ -387,6 +410,12 @@ namespace Shadowrun.LocalService.Core.Http
             if (couponResponse != null)
             {
                 return couponResponse;
+            }
+
+            var commandResponse = TryServeCommandSystem(request, remoteEndpoint);
+            if (commandResponse != null)
+            {
+                return commandResponse;
             }
 
             if (StartsWith(path, "/Matchmaking/") || StartsWith(path, "/ChatAndFriends/"))

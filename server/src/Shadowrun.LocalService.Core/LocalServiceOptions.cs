@@ -26,6 +26,8 @@ public sealed class LocalServiceOptions
         EnableDebugApi = false;
         DebugApiPort = 18080;
         DebugApiToken = null;
+        GatewayAuthSecret = Environment.GetEnvironmentVariable("SRO_GATEWAY_AUTH_SECRET");
+        AllowInsecureOpenAdminApi = false;
         PhotonStrictAuthDisconnectOnBlockedMutation = ReadBoolFromEnvironment("SRO_PHOTON_STRICT_AUTH", false);
 
         EnableAiLogic = DefaultEnableAiLogic;
@@ -73,6 +75,8 @@ public sealed class LocalServiceOptions
     public bool EnableDebugApi { get; set; }
     public int DebugApiPort { get; set; }
     public string DebugApiToken { get; set; }
+    public string GatewayAuthSecret { get; set; }
+    public bool AllowInsecureOpenAdminApi { get; set; }
     public bool PhotonStrictAuthDisconnectOnBlockedMutation { get; set; }
     public bool UseSqlite { get; set; }
     public bool MigrateJsonToSqlite { get; set; }
