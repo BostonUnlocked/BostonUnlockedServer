@@ -152,6 +152,8 @@ namespace Shadowrun.LocalService.Host
 			var aplayPort = 5055;
 			var photonPort = 4530;
 			var noFileLogs = false;
+			var noMissionLogs = false;
+			var missionLogRetentionDays = 1;
 			var useFixedMissionSeeds = false;
 			var enableDebugApi = false;
 			var debugApiPort = 18080;
@@ -172,6 +174,20 @@ namespace Shadowrun.LocalService.Host
 				if (string.Equals(arg, "--no-file-logs", StringComparison.OrdinalIgnoreCase))
 				{
 					noFileLogs = true;
+					continue;
+				}
+				if (string.Equals(arg, "--no-mission-logs", StringComparison.OrdinalIgnoreCase))
+				{
+					noMissionLogs = true;
+					continue;
+				}
+				if (string.Equals(arg, "--mission-log-retention-days", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+				{
+					int parsedMissionLogRetentionDays;
+					if (int.TryParse(args[++i], out parsedMissionLogRetentionDays) && parsedMissionLogRetentionDays > 0)
+					{
+						missionLogRetentionDays = parsedMissionLogRetentionDays;
+					}
 					continue;
 				}
 				if (string.Equals(arg, "--use-sqlite", StringComparison.OrdinalIgnoreCase))
@@ -274,6 +290,8 @@ namespace Shadowrun.LocalService.Host
 			options.APlayPort = aplayPort;
 			options.PhotonPort = photonPort;
 			options.DisableFileLogs = noFileLogs;
+			options.EnableMissionInstanceLogs = !noMissionLogs;
+			options.MissionLogRetentionDays = missionLogRetentionDays;
 			options.UseFixedMissionSeeds = useFixedMissionSeeds;
 			options.EnableDebugApi = enableDebugApi;
 			options.DebugApiPort = debugApiPort;
@@ -418,9 +436,13 @@ namespace Shadowrun.LocalService.Host
 				}
 			}
 
+			var missionLogsDir = (!_options.DisableFileLogs && _options.EnableMissionInstanceLogs)
+				? _options.MissionLogDir
+				: null;
+
 			_logger = _options.DisableFileLogs
-				? new RequestLogger(null, null, null, _options.StructuredLogRotationIntervalMinutes, _options.StructuredLogRetentionDays)
-				: new RequestLogger(_options.EventsLogPrefix, _options.DiagnosticsLogPrefix, _options.PlayerBugReportsLogPrefix, _options.StructuredLogRotationIntervalMinutes, _options.StructuredLogRetentionDays);
+				? new RequestLogger(null, null, null, _options.StructuredLogRotationIntervalMinutes, _options.StructuredLogRetentionDays, null, _options.MissionLogRetentionDays)
+				: new RequestLogger(_options.EventsLogPrefix, _options.DiagnosticsLogPrefix, _options.PlayerBugReportsLogPrefix, _options.StructuredLogRotationIntervalMinutes, _options.StructuredLogRetentionDays, missionLogsDir, _options.MissionLogRetentionDays);
 
 			_logger.Reset();
 			_logger.Log(new
@@ -437,6 +459,9 @@ namespace Shadowrun.LocalService.Host
 				sqliteDatabasePath = _options.UseSqlite ? _options.SqliteDatabasePath : null,
 				rotationIntervalMinutes = _options.StructuredLogRotationIntervalMinutes,
 				retentionDays = _options.StructuredLogRetentionDays,
+				missionInstanceLogsEnabled = !string.IsNullOrEmpty(missionLogsDir),
+				missionLogDir = missionLogsDir,
+				missionLogRetentionDays = _options.MissionLogRetentionDays,
 				missionSeedMode = _options.UseFixedMissionSeeds ? "fixed" : "random",
 				runtime = ".NET Framework 4.8",
 				hostMode = _writeConsole ? "console" : "windows-service",
@@ -456,8 +481,10 @@ namespace Shadowrun.LocalService.Host
 					Console.WriteLine("[localservice-cs] events log prefix: {0}", _options.EventsLogPrefix);
 					Console.WriteLine("[localservice-cs] diagnostics log prefix: {0}", _options.DiagnosticsLogPrefix);
 					Console.WriteLine("[localservice-cs] player bug log prefix: {0}", _options.PlayerBugReportsLogPrefix);
+					Console.WriteLine("[localservice-cs] mission instance logs: {0}", !string.IsNullOrEmpty(missionLogsDir) ? missionLogsDir : "(disabled)");
 					Console.WriteLine("[localservice-cs] log rotation: {0} minutes", _options.StructuredLogRotationIntervalMinutes);
 					Console.WriteLine("[localservice-cs] log retention: {0} day(s)", _options.StructuredLogRetentionDays);
+					Console.WriteLine("[localservice-cs] mission log retention: {0} day(s)", _options.MissionLogRetentionDays);
 				}
 				Console.WriteLine("[localservice-cs] chat admin config: {0}", _options.ChatAdminConfigPath);
 				Console.WriteLine("[localservice-cs] email config: {0}", _options.EmailConfigPath);

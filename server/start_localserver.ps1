@@ -4,6 +4,8 @@ param(
     [int]$APlayPort = 5055,
     [int]$PhotonPort = 4530,
     [switch]$NoFileLogs,
+    [switch]$NoMissionLogs,
+    [int]$MissionLogRetentionDays = 1,
     [switch]$FixedSeed,
     [switch]$UseSqlite,
     [switch]$UseJson,
@@ -228,6 +230,15 @@ $argsList = @(
 
 if ($NoFileLogs) {
     $argsList += '--no-file-logs'
+}
+
+if ($NoMissionLogs) {
+    $argsList += '--no-mission-logs'
+}
+
+if ($MissionLogRetentionDays -gt 0 -and $MissionLogRetentionDays -ne 1) {
+    $argsList += '--mission-log-retention-days'
+    $argsList += $MissionLogRetentionDays
 }
 
 if ($FixedSeed) {

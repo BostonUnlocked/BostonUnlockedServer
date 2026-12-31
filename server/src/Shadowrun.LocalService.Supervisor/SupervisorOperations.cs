@@ -236,6 +236,15 @@ internal sealed class SupervisorOperations(
             }
         }
 
+        var missionLogsDir = Path.Combine(logRootPath, "missions");
+        if (Directory.Exists(missionLogsDir))
+        {
+            foreach (var file in Directory.EnumerateFiles(missionLogsDir, "*.jsonl", SearchOption.TopDirectoryOnly))
+            {
+                archive.CreateEntryFromFile(file, Path.Combine("missions", Path.GetFileName(file)));
+            }
+        }
+
         auditLogger.Log("logs-snapshot-created", new { requesterId, logRootPath, zipPath });
         return zipPath;
     }

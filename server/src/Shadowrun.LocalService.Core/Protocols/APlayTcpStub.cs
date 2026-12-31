@@ -1882,7 +1882,7 @@ namespace Shadowrun.LocalService.Core.Protocols
 
                                 CoopMissionSessionState coopSession;
                                 string coopMissionRejectionReason;
-                                if (!TryGetOrCreateCoopMissionSession(coopGroupName, activeIdentityHash, activeIdentityGuid, activeCareerIndex, mapName, completedStoryMissions, out coopSession, out coopMissionRejectionReason))
+                                if (!TryGetOrCreateCoopMissionSession(coopGroupName, peer, connectionHash, activeIdentityHash, activeIdentityGuid, activeCareerIndex, activeCharacterName, mapName, completedStoryMissions, out coopSession, out coopMissionRejectionReason))
                                 {
                                     var requestMsgNoBaseCancelled = direct.Value.MsgNo + 250;
                                     EnsureMissionEntitiesIntroduced(
@@ -1899,6 +1899,27 @@ namespace Shadowrun.LocalService.Core.Protocols
                                     SendMissionStartCancelled(stream, peer, requestMsgNoBaseCancelled, "sent MetaGameplayCommunicationObject StartMissionCancelled (coop mission already completed; decision=" + coopMissionRejectionReason + ")");
                                     continue;
                                 }
+
+                                _logger.Log(new
+                                {
+                                    ts = RequestLogger.UtcNowIso(),
+                                    type = "coop-mission-participant-joined",
+                                    connectionHash = connectionHash,
+                                    peer = peer,
+                                    accountId = activeIdentityGuid != Guid.Empty ? activeIdentityGuid.ToString("D") : null,
+                                    hostAccountId = ResolveCoopHostAccountIdText(coopGroupName, activeIdentityGuid),
+                                    coopGroupName = coopGroupName,
+                                    missionInstanceId = coopSession != null ? coopSession.MissionInstanceId : null,
+                                    mapName = mapName,
+                                    careerIndex = activeCareerIndex,
+                                    characterName = activeCharacterName,
+                                    gameClientEntityId = gameClientEntityId,
+                                    memberList = hasPrepareMatchPayload
+                                        ? prepareMatchPlayers
+                                        : (payloadStrings.Count > 1 ? payloadStrings[1] : null),
+                                    selectedHenchmanParseSource = selectedHenchmanParseSource,
+                                    henchSelectionCount = coopParsedSelections != null ? coopParsedSelections.Count : 0,
+                                });
 
                                 var requestMsgNoBase = direct.Value.MsgNo + 250;
 
@@ -2960,23 +2981,85 @@ namespace Shadowrun.LocalService.Core.Protocols
                                         missionCommandCommunicationObjectTypeId,
                                         ref sentMissionEntityIntros);
 
+                                    StopAndForgetSoloMission(peer, "superseded-by-new-solo-mission");
+
                                     var soloMissionSeeds = AllocateMissionSeeds("solo", peer, mapName, null);
                                     var seed0 = soloMissionSeeds.Seed0;
                                     var seed1 = soloMissionSeeds.Seed1;
                                     var seed2 = soloMissionSeeds.Seed2;
                                     var seed3 = soloMissionSeeds.Seed3;
 
+                                    Guid soloHostAccountId;
+                                    string soloHostCharacterName;
+                                    string soloHostDisplayName;
+                                    ResolveHostNamesForMissionLog(
+                                        null,
+                                        activeIdentityGuid,
+                                        activeIdentityHash,
+                                        activeCareerIndex,
+                                        activeCharacterName,
+                                        out soloHostAccountId,
+                                        out soloHostCharacterName,
+                                        out soloHostDisplayName);
+
+                                    var soloMissionLogSession = _logger.StartMissionLog(
+                                        "solo",
+                                        mapName,
+                                        soloHostCharacterName,
+                                        soloHostDisplayName,
+                                        soloHostAccountId != Guid.Empty ? soloHostAccountId.ToString("D") : null,
+                                        peer,
+                                        null,
+                                        new uint[] { seed0, seed1, seed2, seed3 });
+                                    var soloMissionInstanceId = soloMissionLogSession != null ? soloMissionLogSession.MissionInstanceId : null;
+                                    if (!IsNullOrWhiteSpace(soloMissionInstanceId))
+                                    {
+                                        _logger.AttachPeerToMissionLog(soloMissionInstanceId, peer, connectionHash);
+                                    }
+
                                     var selectedHenchmen = ResolveSelectedHenchmenForSoloMission(peer, mapName, parsedSelections, activeIdentityGuid, activeIdentityHash, activeCareerIndex);
-                                    var compressedMatchConfiguration = BuildSoloMissionMatchConfiguration(mapName, activeIdentityGuid, activeIdentityHash, activeCareerIndex, activeCharacterName, gameClientEntityId, selectedHenchmen);
+                                    var compressedMatchConfiguration = BuildSoloMissionMatchConfiguration(peer, soloMissionInstanceId, mapName, activeIdentityGuid, activeIdentityHash, activeCareerIndex, activeCharacterName, gameClientEntityId, selectedHenchmen);
 
                                     try
                                     {
-                                        simulationSession = CreateSoloMissionSimulation(peer, mapName, activeIdentityHash, activeCareerIndex, compressedMatchConfiguration, seed0, seed1, seed2, seed3);
+                                        string soloStoryLine;
+                                        int soloChapter;
+                                        simulationSession = CreateSoloMissionSimulation(peer, mapName, activeIdentityHash, activeCareerIndex, compressedMatchConfiguration, seed0, seed1, seed2, seed3, soloMissionInstanceId, out soloStoryLine, out soloChapter);
 
                                         if (simulationSession != null)
                                         {
                                             simulationSessionSync = new object();
-                                            RegisterSoloMissionSession(peer, mapName, seed0, seed1, seed2, seed3, simulationSession, activeIdentityGuid, activeCareerIndex, simulationSessionSync);
+                                            RegisterSoloMissionSession(peer, mapName, seed0, seed1, seed2, seed3, simulationSession, activeIdentityGuid, activeCareerIndex, simulationSessionSync, soloMissionInstanceId);
+
+                                            LogMissionReplayConfig(
+                                                soloMissionInstanceId,
+                                                "solo",
+                                                mapName,
+                                                null,
+                                                seed0,
+                                                seed1,
+                                                seed2,
+                                                seed3,
+                                                compressedMatchConfiguration,
+                                                soloStoryLine,
+                                                soloChapter,
+                                                simulationSession,
+                                                new object[]
+                                                {
+                                                    new
+                                                    {
+                                                        peer = peer,
+                                                        accountId = activeIdentityGuid != Guid.Empty ? activeIdentityGuid.ToString("D") : null,
+                                                        careerIndex = activeCareerIndex,
+                                                        characterName = soloHostCharacterName,
+                                                        displayName = soloHostDisplayName,
+                                                        gameClientEntityId = gameClientEntityId,
+                                                    }
+                                                });
+                                        }
+                                        else if (!IsNullOrWhiteSpace(soloMissionInstanceId))
+                                        {
+                                            _logger.EndMissionLog(soloMissionInstanceId, "sim-create-returned-null", null);
                                         }
                                     }
                                     catch (Exception ex)
@@ -2987,10 +3070,15 @@ namespace Shadowrun.LocalService.Core.Protocols
                                             ts = RequestLogger.UtcNowIso(),
                                             type = "sim",
                                             peer = peer,
+                                            missionInstanceId = soloMissionInstanceId,
                                             status = "failed",
                                             mapName = mapName,
                                             message = ex.Message,
                                         });
+                                        if (!IsNullOrWhiteSpace(soloMissionInstanceId))
+                                        {
+                                            _logger.EndMissionLog(soloMissionInstanceId, "sim-create-failed", new { error = ex.Message });
+                                        }
                                     }
 
                                     SendMissionStartAccepted(

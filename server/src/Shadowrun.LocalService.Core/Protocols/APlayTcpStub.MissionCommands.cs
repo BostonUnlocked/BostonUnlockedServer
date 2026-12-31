@@ -43,10 +43,28 @@ namespace Shadowrun.LocalService.Core.Protocols
                 return;
             }
 
-            if (missionLog != null)
+            var activeMissionInstanceId = simulationSession != null ? simulationSession.MissionInstanceId : null;
+            _logger.Log(new
             {
-                _logger.Log(missionLog);
-            }
+                ts = RequestLogger.UtcNowIso(),
+                type = "aplay-mission-command",
+                peer = peer,
+                accountId = activeIdentityGuid != Guid.Empty ? activeIdentityGuid.ToString("D") : null,
+                coopGroupName = currentCoopGroupName,
+                missionInstanceId = activeMissionInstanceId,
+                directMessageNumber = directMessageNumber,
+                field = request.Kind.ToString(),
+                gameClientEntityId = gameClientEntityId,
+                gameClientRefType = request.GameClientRefType,
+                gameClientRefId = request.GameClientRefId,
+                agentId = request.AgentId,
+                weaponIndex = request.WeaponIndex,
+                skillIndex = request.SkillIndex,
+                skillId = request.SkillId,
+                targetX = request.TargetX,
+                targetY = request.TargetY,
+                rawHex = data != null ? ToHexString(data, 0, data.Length).ToLowerInvariant() : string.Empty,
+            });
 
             var responseMsgNoBase = directMessageNumber + 1000;
 
@@ -653,6 +671,29 @@ namespace Shadowrun.LocalService.Core.Protocols
             SendRawFrame(stream, peer, PrefixLength(activateCore), "echoed GameworldCommunicationObject ActivateActiveSkill from MissionCommand");
             BroadcastToCoopMissionPeers(currentCoopGroupName, peer, PrefixLength(activateCore), "echoed GameworldCommunicationObject ActivateActiveSkill from MissionCommand (coop bcast)");
 
+            _logger.Log(new
+            {
+                ts = RequestLogger.UtcNowIso(),
+                type = "mission-command-broadcast",
+                peer = peer,
+                accountId = activeIdentityGuid != Guid.Empty ? activeIdentityGuid.ToString("D") : null,
+                coopGroupName = currentCoopGroupName,
+                missionInstanceId = simulationSession != null ? simulationSession.MissionInstanceId : null,
+                source = "player",
+                cmd = "ActivateActiveSkill",
+                agentId = request.AgentId.Value,
+                weaponIndex = request.WeaponIndex.Value,
+                skillIndex = request.SkillIndex.Value,
+                skillId = request.SkillId.Value,
+                targetX = request.TargetX.Value,
+                targetY = request.TargetY.Value,
+                seed0 = seed0,
+                seed1 = seed1,
+                seed2 = seed2,
+                seed3 = seed3,
+                seeds = new uint[] { seed0, seed1, seed2, seed3 },
+            });
+
             TryBroadcastAiTurnActions(stream, peer, currentCoopGroupName, gameworldEntityId, responseMsgNoBase + 3, aiActions, simulationSession);
             SendPendingLootPreviews(simulationSession, stream, peer, responseMsgNoBase + 950, currentCoopGroupName, activeIdentityHash, activeIdentityGuid, activeCareerIndex);
         }
@@ -1052,9 +1093,19 @@ namespace Shadowrun.LocalService.Core.Protocols
                 }
             }
 
+            string coopMissionInstanceIdForLeave = null;
+            string deferredCoopCloseMissionInstanceId = null;
+            object deferredCoopCloseEndSummary = null;
             if (!IsNullOrWhiteSpace(coopGroupNameForLeave))
             {
-                UnregisterCoopMissionParticipant(coopGroupNameForLeave, peer, false);
+                UnregisterCoopMissionParticipant(
+                    coopGroupNameForLeave,
+                    peer,
+                    false,
+                    true,
+                    out coopMissionInstanceIdForLeave,
+                    out deferredCoopCloseMissionInstanceId,
+                    out deferredCoopCloseEndSummary);
             }
 
             int lootNuyenReward = 0;
@@ -1361,6 +1412,14 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             if (simulationSession == null)
             {
+                if (!IsNullOrWhiteSpace(coopMissionInstanceIdForLeave))
+                {
+                    _logger.DetachPeerFromMissionLog(coopMissionInstanceIdForLeave, peer);
+                }
+                if (!IsNullOrWhiteSpace(deferredCoopCloseMissionInstanceId))
+                {
+                    _logger.EndMissionLog(deferredCoopCloseMissionInstanceId, "leave-mission", deferredCoopCloseEndSummary);
+                }
                 return;
             }
 
@@ -1372,15 +1431,38 @@ namespace Shadowrun.LocalService.Core.Protocols
                     type = "mission-party-transition-end",
                     peer = peer,
                     coopGroupName = coopGroupNameForLeave,
+                    missionInstanceId = coopMissionInstanceIdForLeave ?? simulationSession.MissionInstanceId,
                     participantId = participantId,
                     lifecycle = "coop-unregister",
                 });
+
+                var missionIdToDetach = coopMissionInstanceIdForLeave ?? simulationSession.MissionInstanceId;
+                if (!IsNullOrWhiteSpace(missionIdToDetach))
+                {
+                    _logger.DetachPeerFromMissionLog(missionIdToDetach, peer);
+                }
+                if (!IsNullOrWhiteSpace(deferredCoopCloseMissionInstanceId))
+                {
+                    _logger.EndMissionLog(deferredCoopCloseMissionInstanceId, "leave-mission", deferredCoopCloseEndSummary);
+                }
 
                 currentCoopGroupName = null;
                 simulationSession = null;
                 simulationSessionSync = null;
                 return;
             }
+
+            var soloMissionInstanceIdForLeave = simulationSession.MissionInstanceId;
+            _logger.Log(new
+            {
+                ts = RequestLogger.UtcNowIso(),
+                type = "mission-party-transition-end",
+                peer = peer,
+                coopGroupName = currentCoopGroupName,
+                missionInstanceId = soloMissionInstanceIdForLeave,
+                participantId = participantId,
+                lifecycle = "solo-stop",
+            });
 
             try
             {
@@ -1392,16 +1474,6 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             simulationSession = null;
             simulationSessionSync = null;
-
-            _logger.Log(new
-            {
-                ts = RequestLogger.UtcNowIso(),
-                type = "mission-party-transition-end",
-                peer = peer,
-                coopGroupName = currentCoopGroupName,
-                participantId = participantId,
-                lifecycle = "solo-stop",
-            });
         }
     }
 }

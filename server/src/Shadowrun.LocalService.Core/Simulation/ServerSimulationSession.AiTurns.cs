@@ -53,6 +53,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim",
                         peer = _peer,
+                        missionInstanceId = _missionInstanceId,
                         action = "skip-ai",
                         status = "no-current-team",
                     });
@@ -66,6 +67,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim",
                         peer = _peer,
+                        missionInstanceId = _missionInstanceId,
                         action = "skip-ai",
                         status = "current-team-not-ai",
                         teamId = team.ID,
@@ -95,6 +97,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     { "ts", RequestLogger.UtcNowIso() },
                     { "type", "sim" },
                     { "peer", _peer },
+                    { "missionInstanceId", _missionInstanceId },
                     { "action", "skip-ai" },
                     { "count", actions.Count },
                     { "agents", actions.Select(a => a.AgentId).ToArray() },
@@ -140,6 +143,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "skip-ai",
                     status = "no-activatable-members",
                     teamId = team.ID,
@@ -174,6 +178,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "skip-ai",
                     status = "no-registered-ai-agent",
                     teamId = team.ID,
@@ -201,6 +206,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "skip-ai",
                     status = "inactive-ai-group",
                     teamId = team.ID,
@@ -249,6 +255,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                         ts = RequestLogger.UtcNowIso(),
                         type = "ai",
                         peer = _peer,
+                        missionInstanceId = _missionInstanceId,
                         teamId = team != null ? (int?)team.ID : null,
                         agentId = plan.Agent != null ? (int?)plan.Agent.Id : null,
                         decisionSkillId = plan.SkillId,
@@ -359,11 +366,11 @@ namespace Shadowrun.LocalService.Core.Simulation
             bool madeProgress;
             if (executedPlan.IsMove)
             {
-                madeProgress = ExecuteCommand(cmd, executedPlan.CommandName, null, null, null, executedPlan.TargetPosition.X, executedPlan.TargetPosition.Y);
+                madeProgress = ExecuteCommand(cmd, executedPlan.CommandName, null, null, null, executedPlan.TargetPosition.X, executedPlan.TargetPosition.Y, null);
             }
             else
             {
-                madeProgress = ExecuteCommand(cmd, executedPlan.CommandName, executedPlan.WeaponIndex, executedPlan.SkillIndex, executedPlan.SkillId, executedPlan.TargetPosition.X, executedPlan.TargetPosition.Y);
+                madeProgress = ExecuteCommand(cmd, executedPlan.CommandName, executedPlan.WeaponIndex, executedPlan.SkillIndex, executedPlan.SkillId, executedPlan.TargetPosition.X, executedPlan.TargetPosition.Y, seeds);
             }
 
             // If the AI command was effectively a no-op (common when activity conditions fail), don't spin.
@@ -391,7 +398,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     _random,
                     fallbackSeeds);
 
-                var fallbackProgress = ExecuteCommand(fallbackCmd, "AI.EndTeamTurn", 0, 0, EndTeamTurnSkillId, fallbackPos.X, fallbackPos.Y);
+                var fallbackProgress = ExecuteCommand(fallbackCmd, "AI.EndTeamTurn", 0, 0, EndTeamTurnSkillId, fallbackPos.X, fallbackPos.Y, fallbackSeeds);
                 if (!fallbackProgress)
                 {
                     return false;
@@ -536,6 +543,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim-interactive-target-normalized",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     mapName = _missionDefinition != null ? _missionDefinition.Name : null,
                     entityId = entity.Id,
                     teamId = team.TeamID,

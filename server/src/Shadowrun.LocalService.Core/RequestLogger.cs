@@ -10,14 +10,16 @@ using System.Web.Script.Serialization;
 
 namespace Shadowrun.LocalService.Core
 {
-public sealed class RequestLogger
+public sealed partial class RequestLogger
 {
     private const string EventsStream = "events";
     private const string DiagnosticsStream = "diagnostics";
     private const string PlayerBugsStream = "player-bugs";
+    private const string MissionStream = "mission";
     private const string SchemaVersion = "1";
 
     private static readonly JavaScriptSerializer Json = CreateSerializer();
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
     private static long _connectionSequence;
 
     private readonly string _eventsPrefix;
@@ -44,15 +46,22 @@ public sealed class RequestLogger
     }
 
     public RequestLogger(string eventsPrefix, string diagnosticsPrefix, string playerBugsPrefix, int rotationIntervalMinutes, int retentionDays)
+        : this(eventsPrefix, diagnosticsPrefix, playerBugsPrefix, rotationIntervalMinutes, retentionDays, null, retentionDays)
     {
+    }
+
+    public RequestLogger(string eventsPrefix, string diagnosticsPrefix, string playerBugsPrefix, int rotationIntervalMinutes, int retentionDays, string missionLogsDir, int missionLogRetentionDays)
+    {
+        _rotationInterval = TimeSpan.FromMinutes(rotationIntervalMinutes > 0 ? rotationIntervalMinutes : 5);
+        _retentionPeriod = TimeSpan.FromDays(retentionDays > 0 ? retentionDays : 1);
+        InitializeMissionLogging(missionLogsDir, missionLogRetentionDays > 0 ? missionLogRetentionDays : (retentionDays > 0 ? retentionDays : 1));
+
         if (IsNullOrWhiteSpace(eventsPrefix))
         {
             _eventsPrefix = null;
             _diagnosticsPrefix = null;
             _playerBugsPrefix = null;
             _fileLoggingEnabled = false;
-            _rotationInterval = TimeSpan.FromMinutes(5);
-            _retentionPeriod = TimeSpan.FromDays(1);
             return;
         }
 
@@ -60,8 +69,6 @@ public sealed class RequestLogger
         _diagnosticsPrefix = IsNullOrWhiteSpace(diagnosticsPrefix) ? null : diagnosticsPrefix;
         _playerBugsPrefix = IsNullOrWhiteSpace(playerBugsPrefix) ? null : playerBugsPrefix;
         _fileLoggingEnabled = true;
-        _rotationInterval = TimeSpan.FromMinutes(rotationIntervalMinutes > 0 ? rotationIntervalMinutes : 5);
-        _retentionPeriod = TimeSpan.FromDays(retentionDays > 0 ? retentionDays : 1);
 
         EnsureParentDirectory(_eventsPrefix);
         if (_diagnosticsPrefix != null)
@@ -136,7 +143,7 @@ public sealed class RequestLogger
 
     public void RegisterConnectionContext(string protocol, string peer, string connectionHash)
     {
-        if (!_fileLoggingEnabled || IsNullOrWhiteSpace(connectionHash))
+        if ((!_fileLoggingEnabled && !_missionLoggingEnabled) || IsNullOrWhiteSpace(connectionHash))
         {
             return;
         }
@@ -161,7 +168,7 @@ public sealed class RequestLogger
 
     public void UpdateConnectionAccountId(string protocol, string peer, string connectionHash, string accountId)
     {
-        if (!_fileLoggingEnabled || IsNullOrWhiteSpace(accountId))
+        if ((!_fileLoggingEnabled && !_missionLoggingEnabled) || IsNullOrWhiteSpace(accountId))
         {
             return;
         }
@@ -183,7 +190,7 @@ public sealed class RequestLogger
 
     public void UpdateConnectionHostAccountId(string protocol, string peer, string connectionHash, string hostAccountId)
     {
-        if (!_fileLoggingEnabled)
+        if (!_fileLoggingEnabled && !_missionLoggingEnabled)
         {
             return;
         }
@@ -200,7 +207,7 @@ public sealed class RequestLogger
 
     public void ClearConnectionHostAccountId(string protocol, string peer, string connectionHash)
     {
-        if (!_fileLoggingEnabled)
+        if (!_fileLoggingEnabled && !_missionLoggingEnabled)
         {
             return;
         }
@@ -217,7 +224,7 @@ public sealed class RequestLogger
 
     public void ClearConnectionContext(string protocol, string peer, string connectionHash)
     {
-        if (!_fileLoggingEnabled)
+        if (!_fileLoggingEnabled && !_missionLoggingEnabled)
         {
             return;
         }
@@ -245,26 +252,58 @@ public sealed class RequestLogger
 
     private void WriteStructured(string streamName, string defaultLevel, object payload)
     {
-        if (!_fileLoggingEnabled)
+        if (!_fileLoggingEnabled && !_missionLoggingEnabled)
         {
             return;
         }
 
         var utcNow = DateTimeOffset.UtcNow;
-        var record = NormalizePayload(streamName, defaultLevel, payload, utcNow);
-        var json = Json.Serialize(record);
+        var raw = ToDictionary(payload);
+        var record = NormalizePayload(streamName, defaultLevel, raw, utcNow);
+
+        string missionFilePath;
+        string missionInstanceId;
+        long missionSeq;
+        var hasMissionTarget = TryResolveMissionLogWriteTarget(streamName, raw, record, out missionFilePath, out missionInstanceId, out missionSeq);
+        if (hasMissionTarget && !IsNullOrWhiteSpace(missionInstanceId))
+        {
+            record["missionInstanceId"] = missionInstanceId;
+        }
+
+        var json = _fileLoggingEnabled ? Json.Serialize(record) : null;
+        string missionJson = null;
+        if (hasMissionTarget && !IsNullOrWhiteSpace(missionFilePath))
+        {
+            var missionRecord = new Dictionary<string, object>(record, StringComparer.OrdinalIgnoreCase);
+            missionRecord["missionSeq"] = missionSeq;
+            missionJson = Json.Serialize(missionRecord);
+        }
+
+        var activeMissionPaths = SnapshotActiveMissionFilePaths();
 
         lock (_writeLock)
         {
-            CleanupExpiredFiles_NoLock(utcNow);
-            var targetPath = GetCurrentBucketPath_NoLock(streamName, utcNow);
-            File.AppendAllText(targetPath, json + Environment.NewLine, Encoding.UTF8);
+            CleanupExpiredFiles_NoLock(utcNow, activeMissionPaths);
+            if (_fileLoggingEnabled && json != null)
+            {
+                var targetPath = GetCurrentBucketPath_NoLock(streamName, utcNow);
+                File.AppendAllText(targetPath, json + Environment.NewLine, Encoding.UTF8);
+            }
+            if (missionJson != null && !IsNullOrWhiteSpace(missionFilePath))
+            {
+                try
+                {
+                    File.AppendAllText(missionFilePath, missionJson + Environment.NewLine, Utf8NoBom);
+                }
+                catch
+                {
+                }
+            }
         }
     }
 
-    private Dictionary<string, object> NormalizePayload(string streamName, string defaultLevel, object payload, DateTimeOffset utcNow)
+    private Dictionary<string, object> NormalizePayload(string streamName, string defaultLevel, Dictionary<string, object> raw, DateTimeOffset utcNow)
     {
-        var raw = ToDictionary(payload);
         var timestamp = GetString(raw, "timestamp");
         if (IsNullOrWhiteSpace(timestamp))
         {
@@ -417,34 +456,40 @@ public sealed class RequestLogger
 
     private void CleanupExpiredFiles(DateTimeOffset utcNow)
     {
-        if (!_fileLoggingEnabled)
+        if (!_fileLoggingEnabled && !_missionLoggingEnabled)
         {
             return;
         }
+
+        var activeMissionPaths = SnapshotActiveMissionFilePaths();
 
         lock (_writeLock)
         {
-            CleanupExpiredFiles_NoLock(utcNow);
+            CleanupExpiredFiles_NoLock(utcNow, activeMissionPaths);
         }
     }
 
-    private void CleanupExpiredFiles_NoLock(DateTimeOffset utcNow)
+    private void CleanupExpiredFiles_NoLock(DateTimeOffset utcNow, HashSet<string> activeMissionPaths)
     {
-        if (_retentionPeriod <= TimeSpan.Zero)
-        {
-            return;
-        }
-
         if (_lastCleanupUtc != default(DateTimeOffset) && (utcNow - _lastCleanupUtc) < TimeSpan.FromMinutes(1))
         {
             return;
         }
 
         _lastCleanupUtc = utcNow;
-        CleanupStreamFiles(_eventsPrefix, utcNow);
-        if (_diagnosticsPrefix != null)
+
+        if (_fileLoggingEnabled && _retentionPeriod > TimeSpan.Zero)
         {
-            CleanupStreamFiles(_diagnosticsPrefix, utcNow);
+            CleanupStreamFiles(_eventsPrefix, utcNow);
+            if (_diagnosticsPrefix != null)
+            {
+                CleanupStreamFiles(_diagnosticsPrefix, utcNow);
+            }
+        }
+
+        if (_missionLoggingEnabled && _missionLogRetentionPeriod > TimeSpan.Zero)
+        {
+            CleanupMissionLogFiles_NoLock(utcNow, activeMissionPaths);
         }
     }
 
