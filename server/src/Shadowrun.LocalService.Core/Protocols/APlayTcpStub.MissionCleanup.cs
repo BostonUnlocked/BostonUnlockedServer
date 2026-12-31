@@ -9,7 +9,7 @@ namespace Shadowrun.LocalService.Core.Protocols
     {
         private sealed class SoloMissionSessionState
         {
-            public SoloMissionSessionState(string peer, string mapName, uint seed0, uint seed1, uint seed2, uint seed3, ServerSimulationSession simulation)
+            public SoloMissionSessionState(string peer, string mapName, uint seed0, uint seed1, uint seed2, uint seed3, ServerSimulationSession simulation, string missionInstanceId)
             {
                 Peer = peer;
                 MapName = mapName;
@@ -18,6 +18,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                 Seed2 = seed2;
                 Seed3 = seed3;
                 Simulation = simulation;
+                MissionInstanceId = missionInstanceId;
                 CreatedUtc = DateTime.UtcNow;
             }
 
@@ -29,6 +30,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             public readonly uint Seed3;
             public readonly DateTime CreatedUtc;
             public readonly ServerSimulationSession Simulation;
+            public readonly string MissionInstanceId;
         }
 
         private static readonly TimeSpan MissionCleanupInterval = TimeSpan.FromSeconds(30);
@@ -38,14 +40,204 @@ namespace Shadowrun.LocalService.Core.Protocols
         private readonly Timer _missionCleanupTimer;
         private int _missionCleanupInProgress;
 
-        private void RegisterSoloMissionSession(string peer, string mapName, uint seed0, uint seed1, uint seed2, uint seed3, ServerSimulationSession simulationSession, Guid accountId, int careerIndex, object syncRoot)
+        private void ResolveHostNamesForMissionLog(
+            string coopGroupName,
+            Guid activeIdentityGuid,
+            string activeIdentityHash,
+            int activeCareerIndex,
+            string activeCharacterName,
+            out Guid hostAccountId,
+            out string hostCharacterName,
+            out string hostDisplayName)
+        {
+            hostAccountId = activeIdentityGuid;
+            hostCharacterName = activeCharacterName;
+            hostDisplayName = null;
+
+            if (!IsNullOrWhiteSpace(coopGroupName))
+            {
+                Guid leaderAccountId;
+                if (CoopGroupHostRegistry.TryGetLeader(coopGroupName, out leaderAccountId) && leaderAccountId != Guid.Empty)
+                {
+                    hostAccountId = leaderAccountId;
+                    if (leaderAccountId != activeIdentityGuid)
+                    {
+                        hostCharacterName = null;
+                    }
+                }
+            }
+
+            var hostIdentityHash = hostAccountId != Guid.Empty
+                ? hostAccountId.ToString("D")
+                : activeIdentityHash;
+
+            if (IsNullOrWhiteSpace(hostCharacterName) && hostAccountId != Guid.Empty && _hubPresenceRegistry != null)
+            {
+                try
+                {
+                    HubPresenceRegistry.Participant presence;
+                    if (_hubPresenceRegistry.TryGetParticipantForAccount(hostAccountId, out presence)
+                        && presence != null
+                        && !IsNullOrWhiteSpace(presence.CharacterName))
+                    {
+                        hostCharacterName = presence.CharacterName;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (IsNullOrWhiteSpace(hostCharacterName) && !IsNullOrWhiteSpace(coopGroupName) && hostAccountId != Guid.Empty)
+            {
+                try
+                {
+                    var participants = GetCoopMissionParticipantsSnapshot(coopGroupName);
+                    for (var i = 0; i < participants.Length; i++)
+                    {
+                        var participant = participants[i];
+                        if (participant != null && participant.IdentityGuid == hostAccountId && _userStore != null && !IsNullOrWhiteSpace(participant.IdentityHash))
+                        {
+                            var participantSlot = _userStore.GetOrCreateCareer(participant.IdentityHash, participant.CareerIndex, false);
+                            if (participantSlot != null && !IsNullOrWhiteSpace(participantSlot.CharacterName))
+                            {
+                                hostCharacterName = participantSlot.CharacterName;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (_userStore != null && !IsNullOrWhiteSpace(hostIdentityHash))
+            {
+                try
+                {
+                    if (IsNullOrWhiteSpace(hostCharacterName))
+                    {
+                        var careerIndex = hostAccountId == activeIdentityGuid
+                            ? activeCareerIndex
+                            : _userStore.GetLastCareerIndex(hostIdentityHash);
+                        if (careerIndex < 0)
+                        {
+                            careerIndex = 0;
+                        }
+
+                        var slot = _userStore.GetOrCreateCareer(hostIdentityHash, careerIndex, false);
+                        if (slot != null && !IsNullOrWhiteSpace(slot.CharacterName))
+                        {
+                            hostCharacterName = slot.CharacterName;
+                        }
+                    }
+
+                    hostDisplayName = _userStore.GetDisplayName(hostIdentityHash);
+                }
+                catch
+                {
+                }
+            }
+
+            if (IsNullOrWhiteSpace(hostCharacterName))
+            {
+                hostCharacterName = !IsNullOrWhiteSpace(activeCharacterName) ? activeCharacterName : hostDisplayName;
+            }
+        }
+
+        private void LogMissionReplayConfig(
+            string missionInstanceId,
+            string mode,
+            string mapName,
+            string coopGroupName,
+            uint seed0,
+            uint seed1,
+            uint seed2,
+            uint seed3,
+            string compressedMatchConfiguration,
+            string storyLine,
+            int chapter,
+            ServerSimulationSession simulationSession,
+            object[] participants)
+        {
+            if (_logger == null || IsNullOrWhiteSpace(missionInstanceId))
+            {
+                return;
+            }
+
+            try
+            {
+                var seeds = new uint[] { seed0, seed1, seed2, seed3 };
+                var aiSeeds = simulationSession != null ? simulationSession.AiPlannerSeeds : null;
+                var initialSnapshot = simulationSession != null ? simulationSession.BuildCompactLogSnapshot(true, true) : null;
+
+                _logger.LogMissionOnly(missionInstanceId, "info", new
+                {
+                    ts = RequestLogger.UtcNowIso(),
+                    type = "mission-replay-config",
+                    missionInstanceId = missionInstanceId,
+                    mode = mode,
+                    mapName = mapName,
+                    missionLevel = simulationSession != null ? simulationSession.MissionLevelName : null,
+                    coopGroupName = coopGroupName,
+                    seed0 = seed0,
+                    seed1 = seed1,
+                    seed2 = seed2,
+                    seed3 = seed3,
+                    seeds = seeds,
+                    seedsHex = RequestLogger.FormatSeedsHex(seeds),
+                    aiPlannerSeeds = aiSeeds,
+                    aiPlannerSeedsHex = RequestLogger.FormatSeedsHex(aiSeeds),
+                    useFixedMissionSeeds = _options != null && _options.UseFixedMissionSeeds,
+                    enableAiLogic = _options != null && _options.EnableAiLogic,
+                    storyLine = storyLine,
+                    chapter = chapter,
+                    staticDataVersion = simulationSession != null ? simulationSession.StaticDataVersion : null,
+                    compressedMatchConfiguration = compressedMatchConfiguration,
+                    participants = participants,
+                    initialSnapshot = initialSnapshot,
+                });
+            }
+            catch
+            {
+            }
+        }
+
+        private static object BuildMissionEndSummary(ServerSimulationSession simulationSession)
+        {
+            if (simulationSession == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return new
+                {
+                    commandCount = simulationSession.ExecutedCommandCount,
+                    round = simulationSession.GetCurrentRound(),
+                    isMissionStarted = simulationSession.IsMissionStarted,
+                    isMissionStopped = simulationSession.IsMissionStopped,
+                    hasMissionEnded = simulationSession.HasMissionEnded(),
+                    finalRngSeeds = simulationSession.GetCurrentRngSeeds(),
+                    finalSnapshot = simulationSession.BuildCompactLogSnapshot(true, false),
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void RegisterSoloMissionSession(string peer, string mapName, uint seed0, uint seed1, uint seed2, uint seed3, ServerSimulationSession simulationSession, Guid accountId, int careerIndex, object syncRoot, string missionInstanceId)
         {
             if (IsNullOrWhiteSpace(peer) || simulationSession == null)
             {
                 return;
             }
 
-            var current = new SoloMissionSessionState(peer, mapName, seed0, seed1, seed2, seed3, simulationSession);
+            var current = new SoloMissionSessionState(peer, mapName, seed0, seed1, seed2, seed3, simulationSession, missionInstanceId);
             SoloMissionSessionState previous = null;
             lock (_soloMissionLock)
             {
@@ -64,14 +256,23 @@ namespace Shadowrun.LocalService.Core.Protocols
                 _debugMissionRegistry.RegisterMission(peer, "solo", peer, null, accountId, careerIndex, mapName, seed0, seed1, seed2, seed3, simulationSession, syncRoot);
             }
 
-            if (previous != null && previous.Simulation != null)
+            if (previous != null)
             {
-                try
+                var previousSummary = BuildMissionEndSummary(previous.Simulation);
+                if (previous.Simulation != null)
                 {
-                    previous.Simulation.Stop();
+                    try
+                    {
+                        previous.Simulation.Stop();
+                    }
+                    catch
+                    {
+                    }
                 }
-                catch
+
+                if (!IsNullOrWhiteSpace(previous.MissionInstanceId))
                 {
+                    _logger.EndMissionLog(previous.MissionInstanceId, "superseded", previousSummary);
                 }
             }
         }
@@ -97,6 +298,9 @@ namespace Shadowrun.LocalService.Core.Protocols
             }
 
             var simulationSession = sessionState != null ? sessionState.Simulation : null;
+            var missionInstanceId = sessionState != null ? sessionState.MissionInstanceId : null;
+            var endSummary = BuildMissionEndSummary(simulationSession);
+
             if (simulationSession != null)
             {
                 try
@@ -114,12 +318,18 @@ namespace Shadowrun.LocalService.Core.Protocols
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim-cleanup",
                         peer = peer,
+                        missionInstanceId = missionInstanceId,
                         reason = reason ?? string.Empty,
                     });
                 }
                 catch
                 {
                 }
+            }
+
+            if (!IsNullOrWhiteSpace(missionInstanceId))
+            {
+                _logger.EndMissionLog(missionInstanceId, reason ?? "solo-stop", endSummary);
             }
 
             if (_debugMissionRegistry != null)

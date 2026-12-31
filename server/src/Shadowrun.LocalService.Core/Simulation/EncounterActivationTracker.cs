@@ -16,6 +16,7 @@ namespace Shadowrun.LocalService.Core.Simulation
     {
         private readonly RequestLogger _logger;
         private readonly string _peer;
+        private readonly string _missionInstanceId;
         private readonly EntitySystem _entitySystem;
         private readonly PortedAiCommanderRepository _portedAiCommanderRepository;
         private readonly RoleFactionLookupTable _roleFactionLookupTable;
@@ -23,24 +24,30 @@ namespace Shadowrun.LocalService.Core.Simulation
         private readonly string _missionName;
 
         public EncounterActivationTracker()
-            : this(null, null, null, null, null, null, null)
+            : this(null, null, null, null, null, null, null, null)
         {
         }
 
         public EncounterActivationTracker(RequestLogger logger, string peer, EntitySystem entitySystem)
-            : this(logger, peer, entitySystem, null, null, null, null)
+            : this(logger, peer, entitySystem, null, null, null, null, null)
         {
         }
 
         public EncounterActivationTracker(RequestLogger logger, string peer, EntitySystem entitySystem, ILineOfSightEvaluator lineOfSightEvaluator)
-            : this(logger, peer, entitySystem, lineOfSightEvaluator, null, null, null)
+            : this(logger, peer, entitySystem, lineOfSightEvaluator, null, null, null, null)
         {
         }
 
         public EncounterActivationTracker(RequestLogger logger, string peer, EntitySystem entitySystem, ILineOfSightEvaluator lineOfSightEvaluator, IStaticData staticData, PlayingFactions factions, string missionName)
+            : this(logger, peer, entitySystem, lineOfSightEvaluator, staticData, factions, missionName, null)
+        {
+        }
+
+        public EncounterActivationTracker(RequestLogger logger, string peer, EntitySystem entitySystem, ILineOfSightEvaluator lineOfSightEvaluator, IStaticData staticData, PlayingFactions factions, string missionName, string missionInstanceId)
         {
             _logger = logger;
             _peer = peer;
+            _missionInstanceId = missionInstanceId;
             _entitySystem = entitySystem;
             _portedAiCommanderRepository = new PortedAiCommanderRepository(entitySystem, lineOfSightEvaluator);
             _roleFactionLookupTable = staticData != null && staticData.Globals != null && staticData.Globals.FactionData != null
@@ -153,6 +160,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "encounter-activation",
                     status = "despawn-event",
                     entityId = entity != null ? (int?)entity.Id : null,
@@ -189,6 +197,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "encounter-activation",
                     status = "spawn-event",
                     entityId = entity != null ? (int?)entity.Id : null,
@@ -225,6 +234,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "encounter-activation",
                     status = "move-event",
                     sourceEntityId = entity != null ? (int?)entity.Id : null,
@@ -277,6 +287,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "encounter-activation",
                     status = "action-event",
                     sourceEntityId = entity != null ? (int?)entity.Id : null,
@@ -327,6 +338,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     action = "encounter-activation",
                     status = "change-team-event",
                     entityId = entity != null ? (int?)entity.Id : null,

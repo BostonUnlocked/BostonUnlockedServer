@@ -36,6 +36,15 @@ namespace Shadowrun.LocalService.Core.Simulation
 
         private readonly RequestLogger _logger;
         private readonly string _peer;
+        private readonly string _missionInstanceId;
+        private readonly uint _initialSeed0;
+        private readonly uint _initialSeed1;
+        private readonly uint _initialSeed2;
+        private readonly uint _initialSeed3;
+        private readonly uint _aiSeed0;
+        private readonly uint _aiSeed1;
+        private readonly uint _aiSeed2;
+        private readonly uint _aiSeed3;
 
         private readonly IStaticData _staticData;
         private readonly MissionDefinition _missionDefinition;
@@ -58,10 +67,20 @@ namespace Shadowrun.LocalService.Core.Simulation
         private readonly List<string> _pendingLootPreviews;
         private readonly object _missionStartSync = new object();
         private bool _missionPlayStarted;
+        private int _executedCommandSequence;
 
         private ServerSimulationSession(
             RequestLogger logger,
             string peer,
+            string missionInstanceId,
+            uint initialSeed0,
+            uint initialSeed1,
+            uint initialSeed2,
+            uint initialSeed3,
+            uint aiSeed0,
+            uint aiSeed1,
+            uint aiSeed2,
+            uint aiSeed3,
             IStaticData staticData,
             MissionDefinition missionDefinition,
             MatchConfiguration matchConfiguration,
@@ -80,6 +99,15 @@ namespace Shadowrun.LocalService.Core.Simulation
         {
             _logger = logger;
             _peer = peer;
+            _missionInstanceId = missionInstanceId;
+            _initialSeed0 = initialSeed0;
+            _initialSeed1 = initialSeed1;
+            _initialSeed2 = initialSeed2;
+            _initialSeed3 = initialSeed3;
+            _aiSeed0 = aiSeed0;
+            _aiSeed1 = aiSeed1;
+            _aiSeed2 = aiSeed2;
+            _aiSeed3 = aiSeed3;
             _staticData = staticData;
             _missionDefinition = missionDefinition;
             _matchConfiguration = matchConfiguration;
@@ -97,6 +125,112 @@ namespace Shadowrun.LocalService.Core.Simulation
 
             _enableAiLogic = enableAiLogic;
             _aiPlanner = aiPlanner;
+        }
+
+        internal string MissionInstanceId
+        {
+            get { return _missionInstanceId; }
+        }
+
+        internal int ExecutedCommandCount
+        {
+            get { return _executedCommandSequence; }
+        }
+
+        internal string MissionLevelName
+        {
+            get { return _missionDefinition != null ? _missionDefinition.Level : null; }
+        }
+
+        internal int? StaticDataVersion
+        {
+            get
+            {
+                return _staticData != null && _staticData.Globals != null && _staticData.Globals.VersioningInfo != null
+                    ? (int?)_staticData.Globals.VersioningInfo.Version
+                    : null;
+            }
+        }
+
+        internal uint[] InitialSeeds
+        {
+            get { return new uint[] { _initialSeed0, _initialSeed1, _initialSeed2, _initialSeed3 }; }
+        }
+
+        internal uint[] AiPlannerSeeds
+        {
+            get { return new uint[] { _aiSeed0, _aiSeed1, _aiSeed2, _aiSeed3 }; }
+        }
+
+        internal uint[] GetCurrentRngSeeds()
+        {
+            try
+            {
+                if (_random != null)
+                {
+                    var cur = _random.CurrentSeeds;
+                    return new uint[] { cur.Seed0, cur.Seed1, cur.Seed2, cur.Seed3 };
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        internal int? GetCurrentRound()
+        {
+            try
+            {
+                if (_gameworld != null && _gameworld.EntitySystem != null)
+                {
+                    AttributeBackedStatusValueContainer envStatus;
+                    if (_gameworld.EntitySystem.TryGetComponent<AttributeBackedStatusValueContainer>(EnvironmentEntity.Instance, out envStatus)
+                        && envStatus != null
+                        && envStatus.DoesContain(524291UL))
+                    {
+                        return (int)envStatus[524291UL].Value;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        internal bool HasMissionEnded()
+        {
+            try
+            {
+                return _gameworld != null
+                    && _gameworld.MissionOutcomeTrackingSystem != null
+                    && _gameworld.MissionOutcomeTrackingSystem.HasMissionEnded;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal object BuildCompactLogSnapshot(bool includeInactive, bool includeInteractives)
+        {
+            try
+            {
+                return BuildDebugStateSnapshot(
+                    _missionInstanceId,
+                    _initialSeed0,
+                    _initialSeed1,
+                    _initialSeed2,
+                    _initialSeed3,
+                    includeInactive,
+                    includeInteractives,
+                    false);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         internal LocalMissionLootController.LootGrant[] ResolvePendingLootForParticipant(string participantKey, LocalUserStore userStore, Guid identityGuid, CareerSlot slot)
@@ -192,6 +326,39 @@ namespace Shadowrun.LocalService.Core.Simulation
             int chapter,
             bool enableAiLogic)
         {
+            return Create(
+                logger,
+                peer,
+                staticDataDir,
+                streamingAssetsDir,
+                mapName,
+                compressedMatchConfiguration,
+                seed0,
+                seed1,
+                seed2,
+                seed3,
+                storyLine,
+                chapter,
+                enableAiLogic,
+                null);
+        }
+
+        public static ServerSimulationSession Create(
+            RequestLogger logger,
+            string peer,
+            string staticDataDir,
+            string streamingAssetsDir,
+            string mapName,
+            string compressedMatchConfiguration,
+            uint seed0,
+            uint seed1,
+            uint seed2,
+            uint seed3,
+            string storyLine,
+            int chapter,
+            bool enableAiLogic,
+            string missionInstanceId)
+        {
             if (logger == null) throw new ArgumentNullException("logger");
             if (staticDataDir == null) throw new ArgumentNullException("staticDataDir");
             if (streamingAssetsDir == null) throw new ArgumentNullException("streamingAssetsDir");
@@ -238,6 +405,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                             ts = RequestLogger.UtcNowIso(),
                             type = "mission-loot-call",
                             peer = peer,
+                            missionInstanceId = missionInstanceId,
                             lootTable = lootTable,
                         });
                     }
@@ -249,7 +417,7 @@ namespace Shadowrun.LocalService.Core.Simulation
 
             // Environment entity + core components
             RegisterEnvironmentEntity(staticData, matchConfiguration, gameworldInstance.EntitySystem, gameworldInstance.Factions, levelData);
-            MissionActivityDiagnostics.Install(logger, peer, gameworldInstance);
+            MissionActivityDiagnostics.Install(logger, peer, gameworldInstance, missionInstanceId);
 
             // Critical: feed player/henchman snapshots into the mission template resolver before any spawns occur.
             // If we skip this, player spawns fall back to default templates and diverge from client stats (e.g., metatype movement bonuses).
@@ -276,7 +444,7 @@ namespace Shadowrun.LocalService.Core.Simulation
             var summoningSpawnServiceModule = new SummoningSpawnServiceModule(gameworldInstance.EntitySystem, summonAttributeModificationFactory);
             gameworldInstance.CharacterSpawnService = new CharacterSpawnService(gameworldInstance, summoningSpawnServiceModule);
             gameworldInstance.EntityStateChangeObserver.AddListener(gameworldInstance.CharacterSpawnService);
-            gameworldInstance.EntityStateChangeObserver.AddListener(new MissionEntityStateDiagnosticsListener(logger, peer, gameworldInstance.EntitySystem));
+            gameworldInstance.EntityStateChangeObserver.AddListener(new MissionEntityStateDiagnosticsListener(logger, peer, gameworldInstance.EntitySystem, missionInstanceId));
 
             gameworldInstance.PointOfInterestController = new PointOfInterestController(gameworldInstance.TriggerSystem, levelData, gameworldInstance.EntitySystem);
 
@@ -290,11 +458,24 @@ namespace Shadowrun.LocalService.Core.Simulation
                 gameworldInstance.LineOfSightEvaluator,
                 staticData,
                 gameworldInstance.Factions,
-                missionDefinition != null ? missionDefinition.Name : null);
+                missionDefinition != null ? missionDefinition.Name : null,
+                missionInstanceId);
             if (gameworldInstance.InMissionEventObserver != null)
             {
                 gameworldInstance.InMissionEventObserver.Add(encounterActivationTracker);
             }
+
+            var aiSeed0 = seed0 ^ 0x9E3779B9u;
+            var aiSeed1 = seed1 ^ 0x85EBCA6Bu;
+            var aiSeed2 = seed2 ^ 0xC2B2AE35u;
+            var aiSeed3 = seed3 ^ 0x27D4EB2Fu;
+            if ((aiSeed0 | aiSeed1 | aiSeed2 | aiSeed3) == 0u)
+            {
+                aiSeed3 = 1u;
+            }
+
+            var initialSeedArray = new uint[] { seed0, seed1, seed2, seed3 };
+            var aiSeedArray = new uint[] { aiSeed0, aiSeed1, aiSeed2, aiSeed3 };
 
             try
             {
@@ -303,10 +484,21 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = peer,
+                    missionInstanceId = missionInstanceId,
                     status = "created",
                     mapName = mapName,
                     missionLevel = missionDefinition.Level,
                     staticDataVersion = staticData.Globals.VersioningInfo != null ? (int?)staticData.Globals.VersioningInfo.Version : null,
+                    seed0 = seed0,
+                    seed1 = seed1,
+                    seed2 = seed2,
+                    seed3 = seed3,
+                    seeds = initialSeedArray,
+                    seedsHex = RequestLogger.FormatSeedsHex(initialSeedArray),
+                    aiPlannerSeeds = aiSeedArray,
+                    enableAiLogic = enableAiLogic,
+                    storyLine = storyLine,
+                    chapter = chapter,
                     match = BuildMatchRosterSummary(matchConfiguration),
                     entities = BuildEntityRosterSummary(gameworldInstance),
                 });
@@ -318,6 +510,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = peer,
+                    missionInstanceId = missionInstanceId,
                     status = "roster-failed",
                     message = ex.Message,
                 });
@@ -328,6 +521,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                 ts = RequestLogger.UtcNowIso(),
                 type = "sim",
                 peer = peer,
+                missionInstanceId = missionInstanceId,
                 status = "turn-initial",
                 missionStarted = simulation.IsMissionStarted,
                 missionStopped = simulation.IsMissionStopped,
@@ -344,20 +538,13 @@ namespace Shadowrun.LocalService.Core.Simulation
                 ts = RequestLogger.UtcNowIso(),
                 type = "sim",
                 peer = peer,
+                missionInstanceId = missionInstanceId,
                 status = "started",
                 mapName = mapName,
                 level = missionDefinition.Level,
                 staticDataDir = staticDataDir,
             });
 
-            var aiSeed0 = seed0 ^ 0x9E3779B9u;
-            var aiSeed1 = seed1 ^ 0x85EBCA6Bu;
-            var aiSeed2 = seed2 ^ 0xC2B2AE35u;
-            var aiSeed3 = seed3 ^ 0x27D4EB2Fu;
-            if ((aiSeed0 | aiSeed1 | aiSeed2 | aiSeed3) == 0u)
-            {
-                aiSeed3 = 1u;
-            }
             var aiPlannerRandom = new XORShiftRandomNumberGenerator(aiSeed0, aiSeed1, aiSeed2, aiSeed3);
 
             IAiPlanner aiPlanner = new PortedAiPlanner(
@@ -371,6 +558,15 @@ namespace Shadowrun.LocalService.Core.Simulation
             return new ServerSimulationSession(
                 logger,
                 peer,
+                missionInstanceId,
+                seed0,
+                seed1,
+                seed2,
+                seed3,
+                aiSeed0,
+                aiSeed1,
+                aiSeed2,
+                aiSeed3,
                 staticData,
                 missionDefinition,
                 matchConfiguration,
@@ -775,9 +971,12 @@ namespace Shadowrun.LocalService.Core.Simulation
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim",
                         peer = _peer,
+                        missionInstanceId = _missionInstanceId,
                         status = "mission-play-started",
                         mapName = _missionDefinition != null ? _missionDefinition.Name : null,
                         level = _missionDefinition != null ? _missionDefinition.Level : null,
+                        round = GetCurrentRound(),
+                        rngSeeds = GetCurrentRngSeeds(),
                         teamId = _turnObserver.CurrentTeam != null ? (int?)_turnObserver.CurrentTeam.ID : null,
                         teamAi = _turnObserver.CurrentTeam != null ? (bool?)_turnObserver.CurrentTeam.AIControlled : null,
                     });
@@ -799,15 +998,37 @@ namespace Shadowrun.LocalService.Core.Simulation
             int? targetX,
             int? targetY)
         {
+            return ExecuteCommand(command, commandName, weaponIndex, skillIndex, skillId, targetX, targetY, null);
+        }
+
+        private bool ExecuteCommand(
+            ICommand command,
+            string commandName,
+            int? weaponIndex,
+            int? skillIndex,
+            int? skillId,
+            int? targetX,
+            int? targetY,
+            SeedPackage? commandSeeds)
+        {
             if (command == null)
             {
                 return false;
             }
 
+            var commandSeq = ++_executedCommandSequence;
+            var beforeRound = GetCurrentRound();
+            var rngBefore = GetCurrentRngSeeds();
+            uint[] commandSeedArray = commandSeeds.HasValue
+                ? new uint[] { commandSeeds.Value.Seed0, commandSeeds.Value.Seed1, commandSeeds.Value.Seed2, commandSeeds.Value.Seed3 }
+                : null;
+
             float beforeStd = 0f;
             float beforeMove = 0f;
             float afterStd = 0f;
             float afterMove = 0f;
+            int? beforeHp = null;
+            int? afterHp = null;
 
             int? beforePosX = null;
             int? beforePosY = null;
@@ -829,6 +1050,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     var status = _gameworld.EntitySystem.GetComponent<AttributeBackedStatusValueContainer>(entity);
                     beforeStd = status.GetByIdOrReturnDefault(458754UL);
                     beforeMove = status.GetByIdOrReturnDefault(458755UL);
+                    beforeHp = (int)status.GetByIdOrReturnDefault(458753UL);
 
                     try
                     {
@@ -886,9 +1108,19 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
+                    commandSeq = commandSeq,
                     status = "execute-failed",
                     cmd = commandName,
                     agentId = command.AgentId,
+                    weaponIndex = weaponIndex,
+                    skillIndex = skillIndex,
+                    skillId = skillId,
+                    targetX = targetX,
+                    targetY = targetY,
+                    commandSeeds = commandSeedArray,
+                    rngBefore = rngBefore,
+                    beforeRound = beforeRound,
                     message = ex.Message,
                 });
                 return false;
@@ -898,6 +1130,9 @@ namespace Shadowrun.LocalService.Core.Simulation
             var afterTeamId = afterTeam != null ? (int?)afterTeam.ID : null;
             var afterTeamAi = afterTeam != null ? (bool?)afterTeam.AIControlled : null;
             var afterActivatable = _turnObserver.CurrentActivatableMembers != null ? _turnObserver.CurrentActivatableMembers.Length : 0;
+            var afterRound = GetCurrentRound();
+            var rngAfter = GetCurrentRngSeeds();
+            var missionEnded = HasMissionEnded();
 
             try
             {
@@ -907,6 +1142,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     var status = _gameworld.EntitySystem.GetComponent<AttributeBackedStatusValueContainer>(entity);
                     afterStd = status.GetByIdOrReturnDefault(458754UL);
                     afterMove = status.GetByIdOrReturnDefault(458755UL);
+                    afterHp = (int)status.GetByIdOrReturnDefault(458753UL);
 
                     try
                     {
@@ -986,6 +1222,8 @@ namespace Shadowrun.LocalService.Core.Simulation
                 ts = RequestLogger.UtcNowIso(),
                 type = "sim",
                 peer = _peer,
+                missionInstanceId = _missionInstanceId,
+                commandSeq = commandSeq,
                 status = "executed",
                 cmd = commandName,
                 agentId = command.AgentId,
@@ -994,6 +1232,14 @@ namespace Shadowrun.LocalService.Core.Simulation
                 skillId = skillId,
                 targetX = targetX,
                 targetY = targetY,
+                commandSeeds = commandSeedArray,
+                rngBefore = rngBefore,
+                rngAfter = rngAfter,
+                beforeRound = beforeRound,
+                afterRound = afterRound,
+                beforeHp = beforeHp,
+                afterHp = afterHp,
+                missionEnded = missionEnded,
                 beforeTeamId = beforeTeamId,
                 beforeTeamAi = beforeTeamAi,
                 beforeActivatable = beforeActivatable,
@@ -1074,7 +1320,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                 _random,
                 seeds);
 
-            return ExecuteCommand(cmd, "ActivateActiveSkill", weaponIndex, skillIndex, skillId, targetPos.X, targetPos.Y);
+            return ExecuteCommand(cmd, "ActivateActiveSkill", weaponIndex, skillIndex, skillId, targetPos.X, targetPos.Y, seeds);
         }
 
         private void TryLogInteractionTarget(int agentId, IntVector2D targetPos)
@@ -1095,6 +1341,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim-interaction-target",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     agentId = agentId,
                     targetX = targetPos.X,
                     targetY = targetPos.Y,

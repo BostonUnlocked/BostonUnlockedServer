@@ -150,6 +150,8 @@ namespace Shadowrun.LocalService.Core.Protocols
         }
 
         private string BuildSoloMissionMatchConfiguration(
+            string peer,
+            string missionInstanceId,
             string mapName,
             Guid activeIdentityGuid,
             string activeIdentityHash,
@@ -187,6 +189,8 @@ namespace Shadowrun.LocalService.Core.Protocols
                 {
                     ts = RequestLogger.UtcNowIso(),
                     type = "mission-bootstrap-active-slot",
+                    peer = peer,
+                    missionInstanceId = missionInstanceId,
                     mapName = mapName,
                     activeCareerIndex = activeCareerIndex,
                     activeIdentityGuid = activeIdentityGuid != Guid.Empty ? activeIdentityGuid.ToString("D") : string.Empty,
@@ -222,10 +226,13 @@ namespace Shadowrun.LocalService.Core.Protocols
             uint seed0,
             uint seed1,
             uint seed2,
-            uint seed3)
+            uint seed3,
+            string missionInstanceId,
+            out string storyLineForLoot,
+            out int chapterForLoot)
         {
-            var storyLineForLoot = "Main Campaign";
-            var chapterForLoot = 0;
+            storyLineForLoot = "Main Campaign";
+            chapterForLoot = 0;
             if (_userStore != null)
             {
                 try
@@ -254,7 +261,8 @@ namespace Shadowrun.LocalService.Core.Protocols
                 seed3,
                 storyLineForLoot,
                 chapterForLoot,
-                _options != null && _options.EnableAiLogic);
+                _options != null && _options.EnableAiLogic,
+                missionInstanceId);
         }
 
         private static object[] BuildPersistedEquippedItemsDiagnostics(CareerSlot slot)

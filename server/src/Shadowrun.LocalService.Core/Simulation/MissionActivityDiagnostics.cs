@@ -20,16 +20,18 @@ namespace Shadowrun.LocalService.Core.Simulation
 
         private readonly RequestLogger _logger;
         private readonly string _peer;
+        private readonly string _missionInstanceId;
         private readonly GameworldInstance _gameworld;
         private readonly IActivitySystem _innerActivitySystem;
         private readonly IActivitySystemDryRunner _innerDryRunner;
         private readonly IActivitySystemTooltipInformationRunner _innerTooltipRunner;
         private Dictionary<ulong, float> _environmentStatusValues;
 
-        private MissionActivityDiagnostics(RequestLogger logger, string peer, GameworldInstance gameworld)
+        private MissionActivityDiagnostics(RequestLogger logger, string peer, string missionInstanceId, GameworldInstance gameworld)
         {
             _logger = logger;
             _peer = peer;
+            _missionInstanceId = missionInstanceId;
             _gameworld = gameworld;
             _innerActivitySystem = gameworld.ActivitySystem;
             _innerDryRunner = gameworld.ActivityDryRunner;
@@ -39,12 +41,17 @@ namespace Shadowrun.LocalService.Core.Simulation
 
         public static void Install(RequestLogger logger, string peer, GameworldInstance gameworld)
         {
+            Install(logger, peer, gameworld, null);
+        }
+
+        public static void Install(RequestLogger logger, string peer, GameworldInstance gameworld, string missionInstanceId)
+        {
             if (gameworld == null || gameworld.ActivitySystem == null)
             {
                 return;
             }
 
-            var diagnostics = new MissionActivityDiagnostics(logger, peer, gameworld);
+            var diagnostics = new MissionActivityDiagnostics(logger, peer, missionInstanceId, gameworld);
 
             var activitySystem = gameworld.ActivitySystem as ActivitySystem;
             if (activitySystem != null)
@@ -155,6 +162,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "mission-spawn-group-death",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     spawnGroupId = spawnGroup.SpawnGroupId.ToString(),
                     deathActivities = DescribeActivityRefs(spawnGroup.DeathActivities),
                     spawnInfos = DescribeSpawnInfos(spawnGroup.SpawnInfos),
@@ -184,6 +192,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "mission-modify-status-value",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     phase = phase,
                     activityId = activityId,
                     statusValueId = statusValueId,
@@ -240,6 +249,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                             ts = RequestLogger.UtcNowIso(),
                             type = "mission-status-value-change",
                             peer = _peer,
+                            missionInstanceId = _missionInstanceId,
                             statusValueId = entry.Key,
                             previousValue = _environmentStatusValues.ContainsKey(entry.Key) ? (float?)previous : null,
                             currentValue = entry.Value,
@@ -263,6 +273,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                             ts = RequestLogger.UtcNowIso(),
                             type = "mission-status-value-change",
                             peer = _peer,
+                            missionInstanceId = _missionInstanceId,
                             statusValueId = entry.Key,
                             previousValue = (float?)entry.Value,
                             currentValue = (float?)null,

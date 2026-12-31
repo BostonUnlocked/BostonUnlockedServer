@@ -30,6 +30,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             public readonly DateTime CreatedUtc;
 
             public string MapName;
+            public string MissionInstanceId;
             public uint Seed0;
             public uint Seed1;
             public uint Seed2;
@@ -553,7 +554,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             return compressedMatchConfiguration;
         }
 
-        private bool TryGetOrCreateCoopMissionSession(string coopGroupName, string activeIdentityHash, Guid activeIdentityGuid, int activeCareerIndex, string mapName, HashSet<string> completedStoryMissions, out CoopMissionSessionState coopSession, out string rejectionReason)
+        private bool TryGetOrCreateCoopMissionSession(string coopGroupName, string peer, string connectionHash, string activeIdentityHash, Guid activeIdentityGuid, int activeCareerIndex, string activeCharacterName, string mapName, HashSet<string> completedStoryMissions, out CoopMissionSessionState coopSession, out string rejectionReason)
         {
             coopSession = null;
             rejectionReason = "leader-check-not-needed";
@@ -589,6 +590,51 @@ namespace Shadowrun.LocalService.Core.Protocols
 
                     coopSession = new CoopMissionSessionState(coopGroupName);
                     _coopMissionSessions[coopGroupName] = coopSession;
+                }
+            }
+
+            if (coopSession != null)
+            {
+                string ensuredMissionInstanceId = null;
+                lock (coopSession.SyncRoot)
+                {
+                    if (IsNullOrWhiteSpace(coopSession.MissionInstanceId))
+                    {
+                        Guid hostAccountId;
+                        string hostCharacterName;
+                        string hostDisplayName;
+                        ResolveHostNamesForMissionLog(
+                            coopGroupName,
+                            activeIdentityGuid,
+                            activeIdentityHash,
+                            activeCareerIndex,
+                            activeCharacterName,
+                            out hostAccountId,
+                            out hostCharacterName,
+                            out hostDisplayName);
+
+                        var hostAccountIdText = hostAccountId != Guid.Empty ? hostAccountId.ToString("D") : null;
+                        var missionLogSession = _logger.StartMissionLog(
+                            "coop",
+                            mapName,
+                            hostCharacterName,
+                            hostDisplayName,
+                            hostAccountIdText,
+                            peer,
+                            coopGroupName,
+                            null);
+                        if (missionLogSession != null)
+                        {
+                            coopSession.MissionInstanceId = missionLogSession.MissionInstanceId;
+                        }
+                    }
+
+                    ensuredMissionInstanceId = coopSession.MissionInstanceId;
+                }
+
+                if (!IsNullOrWhiteSpace(ensuredMissionInstanceId))
+                {
+                    _logger.AttachPeerToMissionLog(ensuredMissionInstanceId, peer, connectionHash);
                 }
             }
 
@@ -695,6 +741,10 @@ namespace Shadowrun.LocalService.Core.Protocols
         {
             ServerSimulationSession simulationSession;
             ServerSimulationSession createdSimulation = null;
+            string createdMissionInstanceId = null;
+            string createdStoryLine = "Main Campaign";
+            int createdChapter = 0;
+            string createdMatchConfig = null;
             uint createdSeed0 = 0u;
             uint createdSeed1 = 0u;
             uint createdSeed2 = 0u;
@@ -726,6 +776,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim",
                         peer = peer,
+                        missionInstanceId = coopSession.MissionInstanceId,
                         status = "coop-reuse",
                         mapName = mapName,
                         coopGroupName = coopGroupName,
@@ -802,9 +853,14 @@ namespace Shadowrun.LocalService.Core.Protocols
                         seed3,
                         storyLineForLoot,
                         chapterForLoot,
-                        _options != null && _options.EnableAiLogic);
+                        _options != null && _options.EnableAiLogic,
+                        coopSession.MissionInstanceId);
                     simulationSession = coopSession.Simulation;
                     createdSimulation = simulationSession;
+                    createdMissionInstanceId = coopSession.MissionInstanceId;
+                    createdStoryLine = storyLineForLoot;
+                    createdChapter = chapterForLoot;
+                    createdMatchConfig = compressedMatchConfiguration;
                     createdSeed0 = seed0;
                     createdSeed1 = seed1;
                     createdSeed2 = seed2;
@@ -815,6 +871,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim",
                         peer = peer,
+                        missionInstanceId = coopSession.MissionInstanceId,
                         status = "coop-created",
                         mapName = mapName,
                         coopGroupName = coopGroupName,
@@ -829,6 +886,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         ts = RequestLogger.UtcNowIso(),
                         type = "sim",
                         peer = peer,
+                        missionInstanceId = coopSession.MissionInstanceId,
                         status = "failed",
                         mapName = mapName,
                         coopGroupName = coopGroupName,
@@ -839,6 +897,62 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             if (createdSimulation != null)
             {
+                var coopParticipantsForReplay = GetCoopMissionParticipantsSnapshot(coopGroupName);
+                var replayParticipantEntries = new List<object>();
+                if (coopParticipantsForReplay != null)
+                {
+                    for (var i = 0; i < coopParticipantsForReplay.Length; i++)
+                    {
+                        var participant = coopParticipantsForReplay[i];
+                        if (participant == null)
+                        {
+                            continue;
+                        }
+
+                        string charName = null;
+                        string displayName = null;
+                        if (_userStore != null && !IsNullOrWhiteSpace(participant.IdentityHash))
+                        {
+                            try
+                            {
+                                var pSlot = _userStore.GetOrCreateCareer(participant.IdentityHash, participant.CareerIndex, false);
+                                if (pSlot != null)
+                                {
+                                    charName = pSlot.CharacterName;
+                                }
+                                displayName = _userStore.GetDisplayName(participant.IdentityHash);
+                            }
+                            catch
+                            {
+                            }
+                        }
+
+                        replayParticipantEntries.Add(new
+                        {
+                            peer = participant.Peer,
+                            accountId = participant.IdentityGuid != Guid.Empty ? participant.IdentityGuid.ToString("D") : null,
+                            careerIndex = participant.CareerIndex,
+                            characterName = charName,
+                            displayName = displayName,
+                            gameClientEntityId = participant.GameClientEntityId,
+                        });
+                    }
+                }
+
+                LogMissionReplayConfig(
+                    createdMissionInstanceId,
+                    "coop",
+                    mapName,
+                    coopGroupName,
+                    createdSeed0,
+                    createdSeed1,
+                    createdSeed2,
+                    createdSeed3,
+                    createdMatchConfig,
+                    createdStoryLine,
+                    createdChapter,
+                    createdSimulation,
+                    replayParticipantEntries.ToArray());
                 if (_debugMissionRegistry != null && !IsNullOrWhiteSpace(coopGroupName))
                 {
                     Guid hostOrCreatorGuid = Guid.Empty;
@@ -957,11 +1071,33 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         private void UnregisterCoopMissionParticipant(string coopGroupName, string peer)
         {
-            UnregisterCoopMissionParticipant(coopGroupName, peer, true);
+            string unusedMissionId;
+            string unusedDeferredId;
+            object unusedDeferredSummary;
+            UnregisterCoopMissionParticipant(coopGroupName, peer, true, false, out unusedMissionId, out unusedDeferredId, out unusedDeferredSummary);
         }
 
         private void UnregisterCoopMissionParticipant(string coopGroupName, string peer, bool notifyPeersOfLeaveMission)
         {
+            string unusedMissionId;
+            string unusedDeferredId;
+            object unusedDeferredSummary;
+            UnregisterCoopMissionParticipant(coopGroupName, peer, notifyPeersOfLeaveMission, false, out unusedMissionId, out unusedDeferredId, out unusedDeferredSummary);
+        }
+
+        private void UnregisterCoopMissionParticipant(
+            string coopGroupName,
+            string peer,
+            bool notifyPeersOfLeaveMission,
+            bool deferMissionLogClose,
+            out string activeMissionInstanceId,
+            out string deferredCloseMissionInstanceId,
+            out object deferredCloseEndSummary)
+        {
+            activeMissionInstanceId = null;
+            deferredCloseMissionInstanceId = null;
+            deferredCloseEndSummary = null;
+
             if (IsNullOrWhiteSpace(coopGroupName) || IsNullOrWhiteSpace(peer))
             {
                 return;
@@ -981,11 +1117,15 @@ namespace Shadowrun.LocalService.Core.Protocols
                 }
 
                 CoopMissionSessionState session;
-                if (_coopMissionSessions.TryGetValue(coopGroupName, out session) && session != null && session.ReadyPeers != null)
+                if (_coopMissionSessions.TryGetValue(coopGroupName, out session) && session != null)
                 {
-                    lock (session.SyncRoot)
+                    activeMissionInstanceId = session.MissionInstanceId;
+                    if (session.ReadyPeers != null)
                     {
-                        session.ReadyPeers.Remove(peer);
+                        lock (session.SyncRoot)
+                        {
+                            session.ReadyPeers.Remove(peer);
+                        }
                     }
                 }
 
@@ -1106,7 +1246,12 @@ namespace Shadowrun.LocalService.Core.Protocols
                 TryBroadcastCoopParticipantLeaveMission(coopGroupName, peer, departingPlayerIdForLeaveNotify);
             }
 
-            TryStopEmptyCoopMissionGroup(coopGroupName, "participant-empty");
+            if (!deferMissionLogClose && !IsNullOrWhiteSpace(activeMissionInstanceId))
+            {
+                _logger.DetachPeerFromMissionLog(activeMissionInstanceId, peer);
+            }
+
+            TryStopEmptyCoopMissionGroup(coopGroupName, "participant-empty", deferMissionLogClose, out deferredCloseMissionInstanceId, out deferredCloseEndSummary);
         }
 
         private void TryBroadcastCoopParticipantLeaveMission(string coopGroupName, string departingPeer, ulong participantId)
@@ -1188,6 +1333,21 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         private void TryStopEmptyCoopMissionGroup(string coopGroupName, string reason)
         {
+            string unusedMissionId;
+            object unusedSummary;
+            TryStopEmptyCoopMissionGroup(coopGroupName, reason, false, out unusedMissionId, out unusedSummary);
+        }
+
+        private void TryStopEmptyCoopMissionGroup(
+            string coopGroupName,
+            string reason,
+            bool deferMissionLogClose,
+            out string closedMissionInstanceId,
+            out object closedEndSummary)
+        {
+            closedMissionInstanceId = null;
+            closedEndSummary = null;
+
             if (IsNullOrWhiteSpace(coopGroupName))
             {
                 return;
@@ -1221,12 +1381,17 @@ namespace Shadowrun.LocalService.Core.Protocols
                 return;
             }
 
+            string missionInstanceId = null;
+            object endSummary = null;
+
             try
             {
                 lock (session.SyncRoot)
                 {
+                    missionInstanceId = session.MissionInstanceId;
                     if (session.Simulation != null)
                     {
+                        endSummary = BuildMissionEndSummary(session.Simulation);
                         session.Simulation.Stop();
                         session.Simulation = null;
                     }
@@ -1261,11 +1426,25 @@ namespace Shadowrun.LocalService.Core.Protocols
                     ts = RequestLogger.UtcNowIso(),
                     type = "sim-cleanup",
                     coopGroupName = coopGroupName,
+                    missionInstanceId = missionInstanceId,
                     reason = reason ?? string.Empty,
                 });
             }
             catch
             {
+            }
+
+            if (!IsNullOrWhiteSpace(missionInstanceId))
+            {
+                if (deferMissionLogClose)
+                {
+                    closedMissionInstanceId = missionInstanceId;
+                    closedEndSummary = endSummary;
+                }
+                else
+                {
+                    _logger.EndMissionLog(missionInstanceId, reason ?? "coop-stop", endSummary);
+                }
             }
         }
 

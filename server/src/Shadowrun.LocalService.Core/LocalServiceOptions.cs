@@ -22,6 +22,8 @@ public sealed class LocalServiceOptions
         SqliteBusyTimeoutMs = 15000;
         StructuredLogRotationIntervalMinutes = 5;
         StructuredLogRetentionDays = 1;
+        EnableMissionInstanceLogs = true;
+        MissionLogRetentionDays = 1;
         UseFixedMissionSeeds = false;
         EnableDebugApi = false;
         DebugApiPort = 18080;
@@ -71,6 +73,8 @@ public sealed class LocalServiceOptions
     public bool DisableFileLogs { get; set; }
     public int StructuredLogRotationIntervalMinutes { get; set; }
     public int StructuredLogRetentionDays { get; set; }
+    public bool EnableMissionInstanceLogs { get; set; }
+    public int MissionLogRetentionDays { get; set; }
     public bool UseFixedMissionSeeds { get; set; }
     public bool EnableDebugApi { get; set; }
     public int DebugApiPort { get; set; }
@@ -156,6 +160,7 @@ public sealed class LocalServiceOptions
     public string EventsLogPrefix { get { return Path.Combine(LogDir, "events"); } }
     public string DiagnosticsLogPrefix { get { return Path.Combine(LogDir, "diagnostics"); } }
     public string PlayerBugReportsLogPrefix { get { return Path.Combine(LogDir, "player-bugs"); } }
+    public string MissionLogDir { get { return Path.Combine(LogDir, "missions"); } }
 
     private string TryGetPortableSubdir(string name)
     {

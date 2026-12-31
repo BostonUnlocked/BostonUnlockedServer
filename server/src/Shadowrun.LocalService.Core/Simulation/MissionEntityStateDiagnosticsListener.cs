@@ -11,12 +11,19 @@ namespace Shadowrun.LocalService.Core.Simulation
     {
         private readonly RequestLogger _logger;
         private readonly string _peer;
+        private readonly string _missionInstanceId;
         private readonly EntitySystem _entitySystem;
 
         public MissionEntityStateDiagnosticsListener(RequestLogger logger, string peer, EntitySystem entitySystem)
+            : this(logger, peer, entitySystem, null)
+        {
+        }
+
+        public MissionEntityStateDiagnosticsListener(RequestLogger logger, string peer, EntitySystem entitySystem, string missionInstanceId)
         {
             _logger = logger;
             _peer = peer;
+            _missionInstanceId = missionInstanceId;
             _entitySystem = entitySystem;
         }
 
@@ -85,6 +92,7 @@ namespace Shadowrun.LocalService.Core.Simulation
                     ts = RequestLogger.UtcNowIso(),
                     type = "mission-entity-state",
                     peer = _peer,
+                    missionInstanceId = _missionInstanceId,
                     status = status,
                     entityId = entity.Id,
                     hasSpawnInfo = hasSpawnInfo,
