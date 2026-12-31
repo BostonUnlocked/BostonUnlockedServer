@@ -19,6 +19,7 @@ public sealed partial class RequestLogger
     private const string SchemaVersion = "1";
 
     private static readonly JavaScriptSerializer Json = CreateSerializer();
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
     private static long _connectionSequence;
 
     private readonly string _eventsPrefix;
@@ -292,7 +293,7 @@ public sealed partial class RequestLogger
             {
                 try
                 {
-                    File.AppendAllText(missionFilePath, missionJson + Environment.NewLine, Encoding.UTF8);
+                    File.AppendAllText(missionFilePath, missionJson + Environment.NewLine, Utf8NoBom);
                 }
                 catch
                 {

@@ -308,7 +308,7 @@ namespace Shadowrun.LocalService.Core
             {
                 try
                 {
-                    File.AppendAllText(filePath, json + Environment.NewLine, Encoding.UTF8);
+                    File.AppendAllText(filePath, json + Environment.NewLine, Utf8NoBom);
                 }
                 catch
                 {
@@ -403,7 +403,7 @@ namespace Shadowrun.LocalService.Core
                 {
                     if (!IsNullOrWhiteSpace(removed.FilePath))
                     {
-                        File.AppendAllText(removed.FilePath, json + Environment.NewLine, Encoding.UTF8);
+                        File.AppendAllText(removed.FilePath, json + Environment.NewLine, Utf8NoBom);
                     }
                 }
                 catch
