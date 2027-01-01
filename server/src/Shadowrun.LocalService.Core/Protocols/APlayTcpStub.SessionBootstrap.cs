@@ -231,6 +231,8 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             _logger.UpdateConnectionAccountId("aplay", peer, null, activeIdentityGuid);
             RegisterGameClientEntityIdForIdentity(activeIdentityGuid, gameClientEntityId, peer);
+            var connectDeviceModel = payloadStrings != null && payloadStrings.Count > 1 ? payloadStrings[1] : null;
+            RegisterActiveAPlayPeer(peer, stream, activeIdentityGuid, activeIdentityHash, gameClientEntityId, connectDeviceModel);
 
             var careerSummary = BuildCareerSummaryJsonForIdentity(activeIdentityHash);
             var welcomePayload = BuildGameClientWelcomePayload(AccountEntityId, careerSummary);
@@ -331,6 +333,7 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             activeCareerIndex = careerIndex;
             activeCharacterName = characterName;
+            UpdateActiveAPlayPeerCareer(peer, activeCareerIndex, activeCharacterName);
 
             completedStoryMissions.Clear();
             if (slot != null && slot.MainCampaignMissionStates != null)
@@ -435,6 +438,7 @@ namespace Shadowrun.LocalService.Core.Protocols
         {
             cancelHubReadyFallback("leave-current-career");
             RemoveHubPresenceWithBroadcast(peer);
+            UpdateActiveAPlayPeerCareer(peer, 0, null);
             currentHubInstanceId = null;
 
             if (activeIdentityGuid != Guid.Empty)

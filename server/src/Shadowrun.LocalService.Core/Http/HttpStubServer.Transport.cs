@@ -10,6 +10,7 @@ namespace Shadowrun.LocalService.Core.Http
     {
         private const int MaxHttpHeaderBytes = 64 * 1024;
         private const int MaxHttpBodyBytes = 1024 * 1024;
+        private const int MaxCustomLevelHttpBodyBytes = 4 * 1024 * 1024;
 
         private static HttpRequest ReadSingleRequest(NetworkStream stream)
         {
@@ -98,7 +99,12 @@ namespace Shadowrun.LocalService.Core.Http
                 }
             }
 
-            if (contentLength > MaxHttpBodyBytes)
+            var effectiveMaxBody = (!string.IsNullOrEmpty(path)
+                && path.IndexOf("/CommandSystem/Api/v1/CustomLevels", StringComparison.OrdinalIgnoreCase) >= 0)
+                ? MaxCustomLevelHttpBodyBytes
+                : MaxHttpBodyBytes;
+
+            if (contentLength > effectiveMaxBody)
             {
                 throw new InvalidOperationException("HTTP body too large");
             }

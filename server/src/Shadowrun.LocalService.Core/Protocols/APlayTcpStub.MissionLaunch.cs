@@ -44,6 +44,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             SendRawFrame(stream, peer, PrefixLength(missionCommandOwnerCore), "sent AP shared-entity set-owner (entity=7)");
 
             sentMissionEntityIntros = true;
+            MarkMissionEntitiesIntroducedForPeer(peer);
         }
 
         private void SendMissionStartCancelled(NetworkStream stream, string peer, ulong requestMsgNoBase, string note)

@@ -39,6 +39,8 @@ namespace Shadowrun.LocalService.Core.Commands
 
         private readonly object _socialRuntimeLock = new object();
         private ISocialRuntimeBridge _socialRuntime;
+        private readonly object _extendedRuntimeLock = new object();
+        private IExtendedMissionRuntimeBridge _extendedMissionRuntime;
 
         private readonly object _deleteAccountPinsLock = new object();
         private readonly Dictionary<Guid, PendingDeleteAccountPin> _deleteAccountPinsByAccountId = new Dictionary<Guid, PendingDeleteAccountPin>();
@@ -72,6 +74,202 @@ namespace Shadowrun.LocalService.Core.Commands
             {
                 _socialRuntime = socialRuntime;
             }
+        }
+
+        public void AttachExtendedMissionRuntime(IExtendedMissionRuntimeBridge extendedRuntime)
+        {
+            lock (_extendedRuntimeLock)
+            {
+                _extendedMissionRuntime = extendedRuntime;
+            }
+        }
+
+        public IExtendedMissionRuntimeBridge GetExtendedMissionRuntime()
+        {
+            lock (_extendedRuntimeLock)
+            {
+                return _extendedMissionRuntime;
+            }
+        }
+
+        public bool RequireAdminForExtendedFeatures
+        {
+            get { return _options == null || _options.RequireAdminForExtendedFeatures; }
+        }
+
+        public bool IsExtendedFeatureAuthorized(Guid callerAccountId, SessionAuthMethod authMethod, string featureName, out string denyReason)
+        {
+            denyReason = null;
+
+            if (callerAccountId == Guid.Empty)
+            {
+                denyReason = "Missing or invalid authenticated account.";
+                return false;
+            }
+
+            if (!IsCredentialVerifiedSession(authMethod))
+            {
+                denyReason = "Extended features require a credential-verified session.";
+                return false;
+            }
+
+            if (RequireAdminForExtendedFeatures)
+            {
+                string adminDeny;
+                if (!IsHttpAdminAuthorized(callerAccountId, authMethod, out adminDeny))
+                {
+                    denyReason = !string.IsNullOrEmpty(adminDeny)
+                        ? adminDeny
+                        : "Extended features are currently restricted to administrators.";
+                    return false;
+                }
+            }
+
+            var capSnap = ClientCapabilityRegistry.Shared.GetSnapshot(callerAccountId);
+            if (capSnap.ClientKind != ClientKind.BostonRecompiled)
+            {
+                denyReason = "This feature requires the Boston Recompiled client.";
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(featureName) && !capSnap.HasCapability(featureName))
+            {
+                denyReason = string.Format("Client does not advertise required capability '{0}'.", featureName);
+                return false;
+            }
+
+            return true;
+        }
+
+        public bool IsAccountAllowedToBeSpectated(Guid targetAccountId)
+        {
+            if (targetAccountId == Guid.Empty || _userStore == null)
+            {
+                return true;
+            }
+
+            try
+            {
+                var info = _userStore.GetPlayerInfo(targetAccountId.ToString("D"), "SRO");
+                string raw;
+                if (info != null && info.TryGetValue("AllowSpectate", out raw) && !string.IsNullOrEmpty(raw))
+                {
+                    return !string.Equals(raw.Trim(), "false", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(raw.Trim(), "0", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+            }
+
+            return true;
+        }
+
+        public Dictionary<string, object> SetAllowFriendsToSpectate(Guid callerAccountId, bool allow)
+        {
+            if (callerAccountId == Guid.Empty || _userStore == null)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "code", "InvalidAccount" },
+                    { "message", "Unable to update spectate preference." },
+                };
+            }
+
+            var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            updates["AllowSpectate"] = allow ? "True" : "False";
+            _userStore.SetPlayerInfo(callerAccountId.ToString("D"), "SRO", updates);
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "allowFriendsToSpectate", allow },
+            };
+        }
+
+        public Dictionary<string, object> GetPartyCapabilities(Guid callerAccountId)
+        {
+            var social = GetSocialRuntime();
+            var members = social != null ? (social.GetGroupMemberAccountIds(callerAccountId) ?? new Guid[0]) : new Guid[0];
+            if (members.Length == 0 && callerAccountId != Guid.Empty)
+            {
+                members = new[] { callerAccountId };
+            }
+
+            var eval = ClientCapabilityRegistry.Shared.EvaluateParty(members, null);
+            var memberList = new List<object>();
+            var legacyList = new List<string>();
+            for (var i = 0; i < eval.MemberAccountIds.Length; i++)
+            {
+                var mid = eval.MemberAccountIds[i];
+                var snap = ClientCapabilityRegistry.Shared.GetSnapshot(mid);
+                var isLegacy = snap.ClientKind != ClientKind.BostonRecompiled;
+                if (isLegacy)
+                {
+                    legacyList.Add(mid.ToString("D"));
+                }
+                memberList.Add(new Dictionary<string, object>
+                {
+                    { "accountId", mid.ToString("D") },
+                    { "displayName", ResolveAccountDisplayName(mid.ToString("D")) },
+                    { "clientKind", snap.ClientKind.ToString() },
+                    { "clientVersion", snap.ClientVersion ?? string.Empty },
+                    { "isLegacy", isLegacy },
+                    { "capabilities", snap.Capabilities ?? new string[0] },
+                });
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "allNewClients", eval.AllNewClients },
+                { "memberCount", eval.MemberAccountIds.Length },
+                { "legacyMemberAccountIds", legacyList.ToArray() },
+                { "members", memberList.ToArray() },
+                {
+                    "featuresAllowed",
+                    new Dictionary<string, object>
+                    {
+                        { ExtendedFeatureNames.Spectate, ClientCapabilityRegistry.Shared.HasCapability(callerAccountId, ExtendedFeatureNames.Spectate) },
+                        { ExtendedFeatureNames.Adversarial, ClientCapabilityRegistry.Shared.EvaluateParty(members, ExtendedFeatureNames.Adversarial).Allowed },
+                        { ExtendedFeatureNames.GameMaster, ClientCapabilityRegistry.Shared.EvaluateParty(members, ExtendedFeatureNames.GameMaster).Allowed },
+                        { ExtendedFeatureNames.CustomLevels, ClientCapabilityRegistry.Shared.EvaluateParty(members, ExtendedFeatureNames.CustomLevels).Allowed },
+                    }
+                },
+            };
+        }
+
+        public bool AreAccountsFriends(Guid accountIdA, Guid accountIdB)
+        {
+            var social = GetSocialRuntime();
+            return social != null && social.AreFriends(accountIdA, accountIdB);
+        }
+
+        public Guid[] GetFriendAccountIds(Guid accountId)
+        {
+            var social = GetSocialRuntime();
+            return social != null ? (social.GetFriendAccountIds(accountId) ?? new Guid[0]) : new Guid[0];
+        }
+
+        public Guid[] GetPartyMemberAccountIds(Guid accountId)
+        {
+            var social = GetSocialRuntime();
+            return social != null ? (social.GetGroupMemberAccountIds(accountId) ?? new Guid[0]) : new Guid[0];
+        }
+
+        public string GetAccountDisplayName(Guid accountId)
+        {
+            return accountId != Guid.Empty ? ResolveAccountDisplayName(accountId.ToString("D")) : string.Empty;
+        }
+
+        public bool IsAccountAdminById(Guid accountId)
+        {
+            if (accountId == Guid.Empty || _adminConfig == null || !_adminConfig.LoadSucceeded)
+            {
+                return false;
+            }
+            return CheatAuthorizationPolicy.IsHttpAdminAuthorized(accountId, _adminConfig, _allowInsecureOpenAdminApi);
         }
 
         private ISocialRuntimeBridge GetSocialRuntime()
@@ -146,6 +344,14 @@ namespace Shadowrun.LocalService.Core.Commands
             var inMission = isOnline && IsAccountInMission(callerAccountId);
             var careers = BuildCareerDtosForAccount(callerAccountId, identityHash, activeCareerIndex, inMission);
 
+            var clientCapSnap = ClientCapabilityRegistry.Shared.GetSnapshot(callerAccountId);
+            var extEnabled = clientCapSnap.ClientKind == ClientKind.BostonRecompiled
+                && (!RequireAdminForExtendedFeatures || isAdmin);
+            var grantedFeatures = extEnabled
+                ? (clientCapSnap.Capabilities ?? new string[0])
+                : new string[0];
+            var allowSpectate = IsAccountAllowedToBeSpectated(callerAccountId);
+
             return new Dictionary<string, object>
             {
                 { "accountId", identityHash },
@@ -157,6 +363,18 @@ namespace Shadowrun.LocalService.Core.Commands
                 { "careerSlotLimit", slotLimit },
                 { "isOnline", isOnline },
                 { "inMission", inMission },
+                { "allowFriendsToSpectate", allowSpectate },
+                {
+                    "extendedFeatures",
+                    new Dictionary<string, object>
+                    {
+                        { "enabled", extEnabled },
+                        { "requireAdmin", RequireAdminForExtendedFeatures },
+                        { "clientKind", clientCapSnap.ClientKind.ToString() },
+                        { "clientVersion", clientCapSnap.ClientVersion ?? string.Empty },
+                        { "features", grantedFeatures },
+                    }
+                },
                 { "careers", careers },
                 { "serverTimeUtc", RequestLogger.UtcNowIso() },
             };

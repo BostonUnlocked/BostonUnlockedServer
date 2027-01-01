@@ -1,9 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Cliffhanger.Core.Compatibility.Loading;
+using Cliffhanger.SRO.ServerClientCommons.Gameworld.StaticGameData;
+using SRO.Core.Compatibility.Gameplay.Levelrepresentation;
+using SRO.Core.Compatibility.Gameplay.Levelrepresentation.Serialization;
 using Cliffhanger.SRO.ServerClientCommons;
 using Cliffhanger.SRO.ServerClientCommons.Definitions;
 using Cliffhanger.SRO.ServerClientCommons.Matchmaking;
 using Cliffhanger.SRO.ServerClientCommons.Metagameplay;
+using Shadowrun.LocalService.Core.Levels;
 using Shadowrun.LocalService.Core.Persistence;
 
 namespace Shadowrun.LocalService.Core.Career
@@ -530,6 +537,256 @@ namespace Shadowrun.LocalService.Core.Career
                 });
                 return null;
             }
+        }
+
+        public string GetCompressedAdversarialMatchConfiguration(
+            string mapName,
+            string staticDataDir,
+            string streamingAssetsDir,
+            Guid[] runnerIdentityGuids,
+            int[] runnerCareerIndices,
+            CareerSlot[] runnerSlots,
+            ulong[] runnerPlayerIds,
+            PlayerCharacterSnapshot[][] runnerSelectedHenchmen,
+            Guid adversaryIdentityGuid,
+            ulong adversaryPlayerId)
+        {
+            if (runnerIdentityGuids == null || runnerIdentityGuids.Length == 0 || adversaryIdentityGuid == Guid.Empty)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (adversaryPlayerId == 0UL)
+                {
+                    adversaryPlayerId = 9000UL;
+                }
+
+                // Resolve positional indices and Team IDs of hostile teams from level TeamDefinitions (cached)
+                Dictionary<int, int> hostileTeamIdByPos;
+                if (!TryResolveHostileTeamPositions(mapName, staticDataDir, streamingAssetsDir, out hostileTeamIdByPos) || hostileTeamIdByPos.Count == 0)
+                {
+                    _logger.Log(new
+                    {
+                        ts = RequestLogger.UtcNowIso(),
+                        type = "match-config-generate",
+                        status = "failed",
+                        mode = "adversarial",
+                        mapName = mapName,
+                        reason = "hostile-team-lookup-failed",
+                    });
+                    return null;
+                }
+
+                var matchConfig = new MatchConfiguration();
+                var runnerPlayers = new List<IPlayer>();
+                for (var i = 0; i < runnerIdentityGuids.Length; i++)
+                {
+                    var guid = runnerIdentityGuids[i];
+                    var cidx = (runnerCareerIndices != null && i < runnerCareerIndices.Length) ? runnerCareerIndices[i] : 0;
+                    var slot = (runnerSlots != null && i < runnerSlots.Length) ? runnerSlots[i] : null;
+                    var pid = (runnerPlayerIds != null && i < runnerPlayerIds.Length && runnerPlayerIds[i] != 0UL)
+                        ? runnerPlayerIds[i]
+                        : (ulong)(i + 1);
+
+                    var human = new HumanPlayer();
+                    human.AccountHash = guid.ToString();
+                    human.ID = pid;
+                    human.PlayerCharacterSnapshot = BuildPlayerSnapshot(guid, cidx, slot);
+                    if (runnerSelectedHenchmen != null && i < runnerSelectedHenchmen.Length && runnerSelectedHenchmen[i] != null)
+                    {
+                        human.Henchmen = runnerSelectedHenchmen[i];
+                    }
+                    else
+                    {
+                        human.Henchmen = new PlayerCharacterSnapshot[0];
+                    }
+                    runnerPlayers.Add(human);
+                }
+
+                // Adversary human player (no Team-0 runner spawn; owns all hostile enemy teams)
+                var adversaryHuman = new HumanPlayer();
+                adversaryHuman.AccountHash = adversaryIdentityGuid.ToString();
+                adversaryHuman.ID = adversaryPlayerId;
+                adversaryHuman.PlayerCharacterSnapshot = BuildPlayerSnapshot(adversaryIdentityGuid, 0, null);
+                adversaryHuman.Henchmen = new PlayerCharacterSnapshot[0];
+
+                var teams = new List<Team>();
+                var nextAiId = adversaryPlayerId + 1UL;
+                for (var i = 0; i < runnerPlayers.Count; i++)
+                {
+                    if (runnerPlayers[i].ID >= nextAiId)
+                    {
+                        nextAiId = runnerPlayers[i].ID + 1UL;
+                    }
+                }
+
+                for (var pos = 0; pos < DefaultTeamCount; pos++)
+                {
+                    if (pos == 0)
+                    {
+                        var team0 = new Team(runnerPlayers);
+                        team0.ID = 0;
+                        teams.Add(team0);
+                    }
+                    else if (hostileTeamIdByPos.ContainsKey(pos))
+                    {
+                        var advTeam = new Team(adversaryHuman);
+                        advTeam.ID = hostileTeamIdByPos[pos];
+                        teams.Add(advTeam);
+                    }
+                    else
+                    {
+                        var ai = new AIControlledPlayer();
+                        ai.ID = nextAiId++;
+                        var aiTeam = new Team(ai);
+                        aiTeam.ID = pos;
+                        teams.Add(aiTeam);
+                    }
+                }
+
+                matchConfig.Mapname = mapName;
+                matchConfig.Teams = teams;
+
+                var blob = MissionSerializer.SerializeMatchConfiguration(matchConfig);
+                if (IsNullOrWhiteSpace(blob))
+                {
+                    return null;
+                }
+
+                Convert.FromBase64String(blob);
+                _logger.Log(new
+                {
+                    ts = RequestLogger.UtcNowIso(),
+                    type = "match-config-generate",
+                    status = "ok",
+                    mode = "adversarial",
+                    mapName = mapName,
+                    runners = runnerIdentityGuids.Length,
+                    adversaryAccountId = adversaryIdentityGuid.ToString("D"),
+                    adversaryPlayerId = adversaryPlayerId,
+                    hostileTeamSlots = hostileTeamIdByPos.Count,
+                });
+                return blob;
+            }
+            catch (Exception ex)
+            {
+                _logger.Log(new
+                {
+                    ts = RequestLogger.UtcNowIso(),
+                    type = "match-config-generate",
+                    status = "failed",
+                    mode = "adversarial",
+                    mapName = mapName,
+                    message = ex.Message,
+                });
+                return null;
+            }
+        }
+
+        private static readonly object HostileTeamCacheLock = new object();
+        private static readonly Dictionary<string, Dictionary<int, int>> HostileTeamPosCache = new Dictionary<string, Dictionary<int, int>>(StringComparer.OrdinalIgnoreCase);
+
+        private static bool TryResolveHostileTeamPositions(string mapName, string staticDataDir, string streamingAssetsDir, out Dictionary<int, int> hostileTeamIdByPos)
+        {
+            hostileTeamIdByPos = new Dictionary<int, int>();
+            if (IsNullOrWhiteSpace(mapName))
+            {
+                return false;
+            }
+
+            var isCustom = CustomLevelRegistry.IsCustomMapName(mapName);
+            if (!isCustom)
+            {
+                lock (HostileTeamCacheLock)
+                {
+                    Dictionary<int, int> cached;
+                    if (HostileTeamPosCache.TryGetValue(mapName, out cached) && cached != null)
+                    {
+                        hostileTeamIdByPos = new Dictionary<int, int>(cached);
+                        return hostileTeamIdByPos.Count > 0;
+                    }
+                }
+            }
+
+            try
+            {
+                Cliffhanger.SRO.ServerClientCommons.Gameworld.ILevelData levelData = null;
+                if (isCustom && CustomLevelRegistry.Shared != null)
+                {
+                    Cliffhanger.SRO.ServerClientCommons.Metagameplay.MissionDefinition customMission;
+                    CustomLevelRegistry.Shared.TryLoadForSimulation(mapName, null, out customMission, out levelData);
+                }
+                else if (!IsNullOrWhiteSpace(staticDataDir) && !IsNullOrWhiteSpace(streamingAssetsDir))
+                {
+                    var jsonAdapter = new JsonCompositeFileAdapter(staticDataDir, "json");
+                    var staticData = StaticDataInstance.Load(StaticDataLoader.CreateForClient(jsonAdapter)).StaticData;
+                    var mission = staticData.Globals.MissionData.MissionDefinitions.FirstOrDefault(m =>
+                        m != null && (string.Equals(m.Name, mapName, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(m.Level, mapName, StringComparison.OrdinalIgnoreCase)));
+                    if (mission != null && !IsNullOrWhiteSpace(mission.Level))
+                    {
+                        var mapDataPath = Path.Combine(Path.Combine(Path.Combine(streamingAssetsDir, "levels"), mission.Level), "mapdata.json");
+                        if (File.Exists(mapDataPath))
+                        {
+                            var serializer = new SceneObjectDataFileSerializer<SRO.Core.Compatibility.Gameplay.Levelrepresentation.Serialization.Level>(
+                                SRO.Core.Compatibility.Utilities.JsonFxSerializerProvider.Current,
+                                new SRO.Core.Compatibility.Utilities.FileSystem());
+                            var serLevel = serializer.LoadFromFile(mapDataPath);
+                            if (serLevel != null)
+                            {
+                                levelData = Cliffhanger.SRO.ServerClientCommons.Gameworld.LevelData.CreateFromSerializableLevel(mission.Level, serLevel);
+                            }
+                        }
+                    }
+                }
+
+                if (levelData != null && levelData.TeamDefinitions != null)
+                {
+                    var defs = levelData.TeamDefinitions.ToList();
+                    var team0Hostiles = new HashSet<int>();
+                    for (var i = 0; i < defs.Count; i++)
+                    {
+                        if (defs[i] != null && defs[i].ID == 0 && defs[i].Enemies != null)
+                        {
+                            foreach (var eid in defs[i].Enemies)
+                            {
+                                team0Hostiles.Add(eid);
+                            }
+                        }
+                    }
+
+                    for (var pos = 0; pos < defs.Count; pos++)
+                    {
+                        var def = defs[pos];
+                        if (def == null || def.ID == 0)
+                        {
+                            continue;
+                        }
+                        var hostileToZero = team0Hostiles.Contains(def.ID)
+                            || (def.Enemies != null && def.Enemies.Contains(0));
+                        if (hostileToZero)
+                        {
+                            hostileTeamIdByPos[pos] = def.ID;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!isCustom && hostileTeamIdByPos.Count > 0)
+            {
+                lock (HostileTeamCacheLock)
+                {
+                    HostileTeamPosCache[mapName] = new Dictionary<int, int>(hostileTeamIdByPos);
+                }
+            }
+
+            return hostileTeamIdByPos.Count > 0;
         }
 
         private static PlayerCharacterSnapshot BuildPlayerSnapshot(Guid identityGuid, int careerIndex, CareerSlot slot)

@@ -1686,9 +1686,24 @@ namespace Shadowrun.LocalService.Core.Protocols
                                     ref activeIdentityGuid,
                                     ref aplayTransportAccountId);
 
-                                if (_accountConnectionTerminator != null && activeIdentityGuid != Guid.Empty)
+                                if (!shouldCloseAfterRegularConnect && _accountConnectionTerminator != null && activeIdentityGuid != Guid.Empty)
                                 {
                                     _accountConnectionTerminator.Register(activeIdentityGuid, "aplay", connectionHash, peer, client, stream);
+                                    var supersededAPlay = _accountConnectionTerminator.TerminateOtherConnections(activeIdentityGuid, "aplay", connectionHash);
+                                    if (supersededAPlay != null && supersededAPlay.Requested > 0)
+                                    {
+                                        _logger.Log(new
+                                        {
+                                            ts = RequestLogger.UtcNowIso(),
+                                            type = "account-connection-superseded",
+                                            protocol = "aplay",
+                                            accountId = activeIdentityGuid,
+                                            peer = peer,
+                                            connectionHash = connectionHash,
+                                            terminatedRequested = supersededAPlay.Requested,
+                                            terminatedClosed = supersededAPlay.Closed,
+                                        });
+                                    }
                                 }
 
                                 if (shouldCloseAfterRegularConnect)
@@ -1849,6 +1864,39 @@ namespace Shadowrun.LocalService.Core.Protocols
                                 string selectedHenchmanParseSource;
                                 var coopParsedSelections = ParseCoopMissionSelections(hasPrepareMatchPayload, prepareMatchSelectedHenchmen, out selectedHenchmanParseSource);
                                 var mapName = ResolveCoopMissionMapName(hasPrepareMatchPayload, prepareMatchMapName, payloadStrings, coopGroupName);
+
+                                // Gate custom:* maps in Coop PrepareMatch against non-admins, legacy clients, and missing/draft levels
+                                if (Levels.CustomLevelRegistry.IsCustomMapName(mapName))
+                                {
+                                    var memberListForCap = hasPrepareMatchPayload
+                                        ? prepareMatchPlayers
+                                        : (payloadStrings.Count > 1 ? payloadStrings[1] : null);
+                                    var memberGuidsForCap = NormalizeCoopMissionMemberGuids(memberListForCap, activeIdentityGuid);
+                                    var partyCapEval = ClientCapabilityRegistry.Shared.EvaluateParty(memberGuidsForCap, ExtendedFeatureNames.CustomLevels);
+                                    var isCallerAdmin = _commandService != null && _commandService.IsAccountAdminById(activeIdentityGuid);
+                                    var adminOk = _commandService != null && (!_commandService.RequireAdminForExtendedFeatures || isCallerAdmin);
+                                    if (adminOk && _commandService.RequireAdminForExtendedFeatures)
+                                    {
+                                        for (var mi = 0; mi < memberGuidsForCap.Length; mi++)
+                                        {
+                                            if (!_commandService.IsAccountAdminById(memberGuidsForCap[mi]))
+                                            {
+                                                adminOk = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    var customMeta = Levels.CustomLevelRegistry.Shared != null
+                                        ? Levels.CustomLevelRegistry.Shared.GetMetadata(mapName)
+                                        : null;
+                                    var levelReadable = customMeta != null && Levels.CustomLevelRegistry.CanCallerRead(customMeta, activeIdentityGuid, isCallerAdmin);
+                                    if (!partyCapEval.Allowed || !adminOk || !levelReadable)
+                                    {
+                                        var denyCoopMsgNo = direct.Value.MsgNo + 250;
+                                        SendMissionStartCancelled(stream, peer, denyCoopMsgNo, "sent MetaGameplayCommunicationObject StartMissionCancelled (custom map gated in coop PrepareMatch)");
+                                        continue;
+                                    }
+                                }
 
                                 currentMissionMapName = mapName;
 
@@ -2947,7 +2995,28 @@ namespace Shadowrun.LocalService.Core.Protocols
 
                                     currentMissionMapName = mapName;
 
-                                    if (!IsCheatAuthorized(activeIdentityGuid)
+                                    if (Levels.CustomLevelRegistry.IsCustomMapName(mapName))
+                                    {
+                                        var isCallerAdminSolo = _commandService != null && _commandService.IsAccountAdminById(activeIdentityGuid);
+                                        var customMetaSolo = Levels.CustomLevelRegistry.Shared != null
+                                            ? Levels.CustomLevelRegistry.Shared.GetMetadata(mapName)
+                                            : null;
+                                        var customAllowed = _commandService != null
+                                            && IsPeerBostonRecompiled(peer)
+                                            && ClientCapabilityRegistry.Shared.HasCapability(activeIdentityGuid, ExtendedFeatureNames.CustomLevels)
+                                            && (!_commandService.RequireAdminForExtendedFeatures || isCallerAdminSolo)
+                                            && customMetaSolo != null
+                                            && Levels.CustomLevelRegistry.CanCallerRead(customMetaSolo, activeIdentityGuid, isCallerAdminSolo);
+                                        if (!customAllowed)
+                                        {
+                                            var denyMsgNoBase = direct.Value.MsgNo + 250;
+                                            SendMissionStartCancelledWithHubRestore(stream, peer, denyMsgNoBase, cachedHubStatePayload, cachedCreationInfoPayload);
+                                            continue;
+                                        }
+                                    }
+
+                                    if (!Levels.CustomLevelRegistry.IsCustomMapName(mapName)
+                                        && !IsCheatAuthorized(activeIdentityGuid)
                                         && IsMissionCompletedForCareer(activeIdentityHash, activeCareerIndex, mapName, completedStoryMissions))
                                     {
                                         _logger.Log(new
@@ -3030,6 +3099,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                                         {
                                             simulationSessionSync = new object();
                                             RegisterSoloMissionSession(peer, mapName, seed0, seed1, seed2, seed3, simulationSession, activeIdentityGuid, activeCareerIndex, simulationSessionSync, soloMissionInstanceId);
+                                            RegisterSpectatableSoloMission(peer, soloMissionInstanceId, mapName, seed0, seed1, seed2, seed3, compressedMatchConfiguration, simulationSession, simulationSessionSync, activeIdentityGuid);
 
                                             LogMissionReplayConfig(
                                                 soloMissionInstanceId,
@@ -3097,9 +3167,30 @@ namespace Shadowrun.LocalService.Core.Protocols
                                 }
                             }
 
+                            var isExtendedEntityCall = shared.Value.ApMsgId == 1 && shared.Value.EntityId == ExtendedProtocolEntityId;
+                            if (isExtendedEntityCall)
+                            {
+                                HandleExtendedEntityCall(peer, activeIdentityGuid, shared.Value.FieldId, payloadStrings);
+                                continue;
+                            }
+
                             var isMissionCommandCall = shared.Value.ApMsgId == 1 && shared.Value.EntityId == missionCommandEntityId;
                             if (isMissionCommandCall)
                             {
+                                // Spectators cannot issue MissionCommands to alter an active mission
+                                if (IsPeerSpectating(peer))
+                                {
+                                    continue;
+                                }
+
+                                // Bind missions launched asynchronously via ExtendedMatchLobbyRegistry (4v1 / GM / Custom)
+                                TryConsumePendingMissionAttachment(
+                                    peer,
+                                    ref currentCoopGroupName,
+                                    ref currentMissionMapName,
+                                    ref simulationSession,
+                                    ref simulationSessionSync);
+
                                 HandleMissionCommandCall(
                                     stream,
                                     peer,
@@ -3162,6 +3253,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                 finally
                 {
                     connectionClosed.Set();
+                    UnregisterActiveAPlayPeer(peer, aplayTransportAccountId);
                     RemoveHubPresenceWithBroadcast(peer);
                     if (hubPeerStream != null) UnregisterHubPeerStream(peer, hubPeerStream);
 

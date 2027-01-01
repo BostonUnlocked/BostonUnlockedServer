@@ -168,6 +168,7 @@
     <Compile Include="Metagameplay\PortedSkillPurchaseService.cs" />
     <Compile Include="Http\HttpStubServer.Account.cs" />
     <Compile Include="Http\HttpStubServer.Commands.cs" />
+    <Compile Include="Http\HttpStubServer.ExtendedApi.cs" />
     <Compile Include="Http\HttpStubServer.cs" />
     <Compile Include="Http\HttpStubServer.Coupon.cs" />
     <Compile Include="Http\HttpStubServer.Repositories.cs" />
@@ -179,12 +180,20 @@
     <Compile Include="Email\PasswordResetService.cs" />
     <Compile Include="Coupons\HonoredCouponCodes.cs" />
     <Compile Include="Commands\ISocialRuntimeBridge.cs" />
+    <Compile Include="Commands\IExtendedMissionRuntimeBridge.cs" />
     <Compile Include="Commands\ServerCommandService.cs" />
     <Compile Include="Commands\ServerCommandService.Player.cs" />
     <Compile Include="Commands\ServerCommandService.Admin.cs" />
     <Compile Include="Commands\ServerCommandService.Catalogs.cs" />
     <Compile Include="LocalServiceOptions.cs" />
+    <Compile Include="Levels\CustomLevelCompiler.cs" />
+    <Compile Include="Levels\CustomLevelRegistry.cs" />
     <Compile Include="Protocols\APlayTcpStub.cs" />
+    <Compile Include="Protocols\APlayTcpStub.ExtendedProtocol.cs" />
+    <Compile Include="Protocols\APlayTcpStub.Spectator.cs" />
+    <Compile Include="Protocols\APlayTcpStub.ExtendedLobbies.cs" />
+    <Compile Include="Protocols\APlayTcpStub.GmMode.cs" />
+    <Compile Include="Protocols\ClientCapabilityRegistry.cs" />
     <Compile Include="Protocols\APlayTcpStub.CharacterChangeCompatibility.cs" />
     <Compile Include="Protocols\APlayTcpStub.ConnectionLifecycle.cs" />
     <Compile Include="Protocols\APlayTcpStub.CoopMissionSessions.cs" />
@@ -227,6 +236,7 @@
     <Compile Include="Simulation\PortedAiCommanderRepository.cs" />
     <Compile Include="Simulation\ServerSimulationSession.cs" />
     <Compile Include="Simulation\ServerSimulationSession.AiTurns.cs" />
+    <Compile Include="Simulation\ServerSimulationSession.GmCommands.cs" />
     <Compile Include="Simulation\ServerSimulationSession.DebugSnapshot.cs" />
     <Compile Include="Simulation\ServerSimulationSession.Diagnostics.cs" />
     <Compile Include="Simulation\TurnObserver.cs" />

@@ -89,7 +89,7 @@ namespace Shadowrun.LocalService.Core.Http
                 }
 
                 var steamAuthMethod = ResolveSteamSessionAuthMethod(request, remoteEndpoint);
-                SetSessionIdentityWithAuthMethod(session.ToString(), identity, steamAuthMethod);
+                TerminatePreviousLoginsAndIssueSession(identity, session.ToString(), steamAuthMethod, "steam-authenticate");
                 return JsonResponse(200, new Dictionary<string, object>
                 {
                     { "Code", 0 },
@@ -147,7 +147,7 @@ namespace Shadowrun.LocalService.Core.Http
                 }
 
                 var session = Guid.NewGuid();
-                SetSessionIdentityWithAuthMethod(session.ToString(), identity, SessionAuthMethod.CliffhangerPassword);
+                TerminatePreviousLoginsAndIssueSession(identity, session.ToString(), SessionAuthMethod.CliffhangerPassword, "cliffhanger-authenticate");
 
                 return JsonResponse(200, new Dictionary<string, object>
                 {
@@ -632,6 +632,72 @@ namespace Shadowrun.LocalService.Core.Http
                 { "offlineStub", true },
                 { "path", path },
             });
+        }
+
+        private void TerminatePreviousLoginsAndIssueSession(string identityHash, string newSessionHash, SessionAuthMethod authMethod, string authSource)
+        {
+            var removedMapSessions = 0;
+            var removedStoreSessions = 0;
+            AccountConnectionTerminator.TerminationResult termination = null;
+
+            try
+            {
+                if (_sessionIdentityMap != null && !IsNullOrWhiteSpace(identityHash))
+                {
+                    removedMapSessions = _sessionIdentityMap.RemoveIdentity(identityHash);
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (_userStore != null && !IsNullOrWhiteSpace(identityHash))
+                {
+                    removedStoreSessions = _userStore.RemoveSessionsForIdentity(identityHash);
+                }
+            }
+            catch
+            {
+            }
+
+            SetSessionIdentityWithAuthMethod(newSessionHash, identityHash, authMethod);
+
+            Guid accountGuid;
+            if (_accountConnectionTerminator != null && Guid.TryParse(identityHash, out accountGuid) && accountGuid != Guid.Empty)
+            {
+                try
+                {
+                    termination = _accountConnectionTerminator.TerminateAccount(accountGuid);
+                }
+                catch
+                {
+                }
+            }
+
+            var closedConnections = termination != null ? termination.Closed : 0;
+            var requestedConnections = termination != null ? termination.Requested : 0;
+            if (removedMapSessions > 0 || removedStoreSessions > 0 || requestedConnections > 0)
+            {
+                try
+                {
+                    _logger.Log(new
+                    {
+                        ts = RequestLogger.UtcNowIso(),
+                        type = "account-login-superseded",
+                        source = authSource ?? string.Empty,
+                        accountId = identityHash,
+                        removedSessionMapEntries = removedMapSessions,
+                        removedStoreSessions = removedStoreSessions,
+                        terminatedConnectionsRequested = requestedConnections,
+                        terminatedConnectionsClosed = closedConnections,
+                    });
+                }
+                catch
+                {
+                }
+            }
         }
 
         private void SetSessionIdentityWithAuthMethod(string sessionHash, string identityHash, SessionAuthMethod authMethod)

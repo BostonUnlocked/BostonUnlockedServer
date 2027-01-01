@@ -63,23 +63,52 @@ namespace Shadowrun.LocalService.Core.Protocols
 
         public TerminationResult TerminateAccount(Guid accountId)
         {
+            return TerminateConnectionsInternal(accountId, null, null);
+        }
+
+        public TerminationResult TerminateOtherConnections(Guid accountId, string protocol, string keepConnectionHash)
+        {
+            return TerminateConnectionsInternal(accountId, protocol, keepConnectionHash);
+        }
+
+        private TerminationResult TerminateConnectionsInternal(Guid accountId, string protocolFilter, string keepConnectionHash)
+        {
             var result = new TerminationResult();
             if (accountId == Guid.Empty)
             {
                 return result;
             }
 
+            var hasProtocolFilter = !IsNullOrWhiteSpace(protocolFilter);
+            var hasKeepHash = !IsNullOrWhiteSpace(keepConnectionHash);
+
             ConnectionHandle[] handles;
             lock (_lock)
             {
+                var matchedKeys = new List<string>();
                 var matched = new List<ConnectionHandle>();
                 foreach (var kvp in _handlesByKey)
                 {
                     var handle = kvp.Value;
-                    if (handle != null && handle.AccountId == accountId)
+                    if (handle == null || handle.AccountId != accountId)
                     {
-                        matched.Add(handle);
+                        continue;
                     }
+                    if (hasProtocolFilter && !string.Equals(handle.Protocol, protocolFilter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (hasKeepHash && string.Equals(handle.ConnectionHash, keepConnectionHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    matchedKeys.Add(kvp.Key);
+                    matched.Add(handle);
+                }
+
+                for (var i = 0; i < matchedKeys.Count; i++)
+                {
+                    _handlesByKey.Remove(matchedKeys[i]);
                 }
 
                 handles = matched.ToArray();

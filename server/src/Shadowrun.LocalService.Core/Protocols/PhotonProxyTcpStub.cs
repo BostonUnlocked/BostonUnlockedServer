@@ -111,6 +111,41 @@ public sealed partial class PhotonProxyTcpStub : ISocialRuntimeBridge
         return _chatAndFriends != null ? (_chatAndFriends.GetGroupMemberAccountIds(accountId) ?? new Guid[0]) : new Guid[0];
     }
 
+    public bool AreFriends(Guid accountIdA, Guid accountIdB)
+    {
+        if (accountIdA == Guid.Empty || accountIdB == Guid.Empty || _friendsStore == null)
+        {
+            return false;
+        }
+        if (accountIdA == accountIdB)
+        {
+            return true;
+        }
+        var friends = _friendsStore.GetFriends(accountIdA);
+        if (friends == null)
+        {
+            return false;
+        }
+        for (var i = 0; i < friends.Count; i++)
+        {
+            if (friends[i] == accountIdB)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public Guid[] GetFriendAccountIds(Guid accountId)
+    {
+        if (accountId == Guid.Empty || _friendsStore == null)
+        {
+            return new Guid[0];
+        }
+        var friends = _friendsStore.GetFriends(accountId);
+        return friends != null ? friends.ToArray() : new Guid[0];
+    }
+
     public int BroadcastAnnouncement(Guid senderAccountId, string formattedMessage)
     {
         return _chatAndFriends != null ? _chatAndFriends.BroadcastAnnouncement(senderAccountId, formattedMessage) : 0;
