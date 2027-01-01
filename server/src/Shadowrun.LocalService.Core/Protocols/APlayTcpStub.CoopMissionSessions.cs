@@ -45,6 +45,11 @@ namespace Shadowrun.LocalService.Core.Protocols
             public int SelectionUpdateVersion;
             public int ExpectedParticipantCount;
             public bool StartMissionForClientsSent;
+            public string ExtendedMode;
+            public string ExtendedLobbyId;
+            public Guid GmAccountId;
+            public Guid AdversaryAccountId;
+            public bool SkipCampaignRewards;
         }
 
         private readonly object _coopMissionLock = new object();
@@ -863,6 +868,23 @@ namespace Shadowrun.LocalService.Core.Protocols
                     createdMatchConfig = compressedMatchConfiguration;
                     createdSeed0 = seed0;
                     createdSeed1 = seed1;
+                    Guid activeAccountGuid;
+                    if (Guid.TryParse(activeIdentityHash, out activeAccountGuid))
+                    {
+                        RegisterOrUpdateSpectatableCoopMission(
+                            coopGroupName,
+                            coopSession.MissionInstanceId,
+                            !IsNullOrWhiteSpace(coopSession.ExtendedMode) ? coopSession.ExtendedMode.ToLowerInvariant() : "coop",
+                            mapName,
+                            seed0,
+                            seed1,
+                            seed2,
+                            seed3,
+                            compressedMatchConfiguration,
+                            simulationSession,
+                            coopSession.SyncRoot,
+                            activeAccountGuid);
+                    }
                     createdSeed2 = seed2;
                     createdSeed3 = seed3;
 
@@ -1031,6 +1053,16 @@ namespace Shadowrun.LocalService.Core.Protocols
                             }
                         }
                         list.RemoveAt(i);
+                        if (session != null)
+                        {
+                            lock (session.SyncRoot)
+                            {
+                                if (!session.StartMissionForClientsSent && session.ExpectedParticipantCount > list.Count)
+                                {
+                                    session.ExpectedParticipantCount = list.Count;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1108,6 +1140,9 @@ namespace Shadowrun.LocalService.Core.Protocols
             ulong departingPlayerIdForLeaveNotify = 0UL;
             List<Guid> departingIdentityGuids = null;
 
+            IList<ServerSimulationSession.AiTurnAction> postDisconnectAiActions = null;
+            ServerSimulationSession simForPostDisconnectAi = null;
+
             lock (_coopMissionLock)
             {
                 List<CoopMissionParticipant> list;
@@ -1170,6 +1205,11 @@ namespace Shadowrun.LocalService.Core.Protocols
                                             departingPlayerId,
                                             out reassignedToPlayerId,
                                             out reassignedAgentCount);
+                                        if (reassigned && session.Simulation.IsCurrentTeamAiControlled())
+                                        {
+                                            postDisconnectAiActions = session.Simulation.SkipAiTurnsIfNeeded();
+                                            simForPostDisconnectAi = session.Simulation;
+                                        }
                                     }
 
                                     _logger.Log(new
@@ -1224,6 +1264,16 @@ namespace Shadowrun.LocalService.Core.Protocols
                         }
 
                         list.RemoveAt(i);
+                        if (session != null)
+                        {
+                            lock (session.SyncRoot)
+                            {
+                                if (!session.StartMissionForClientsSent && session.ExpectedParticipantCount > list.Count)
+                                {
+                                    session.ExpectedParticipantCount = list.Count;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1244,6 +1294,13 @@ namespace Shadowrun.LocalService.Core.Protocols
             if (notifyPeersOfLeaveMission && departingPlayerIdForLeaveNotify != 0UL)
             {
                 TryBroadcastCoopParticipantLeaveMission(coopGroupName, peer, departingPlayerIdForLeaveNotify);
+                RecordAndFanoutLeaveMission(null, coopGroupName, departingPlayerIdForLeaveNotify);
+            }
+
+            if (postDisconnectAiActions != null && postDisconnectAiActions.Count > 0)
+            {
+                var aiMsgBase = ReserveMetaGameplayMsgNos(postDisconnectAiActions.Count + 4);
+                TryBroadcastAiTurnActions(null, peer, coopGroupName, 5UL, aiMsgBase, postDisconnectAiActions, simForPostDisconnectAi);
             }
 
             if (!deferMissionLogClose && !IsNullOrWhiteSpace(activeMissionInstanceId))
@@ -1417,6 +1474,12 @@ namespace Shadowrun.LocalService.Core.Protocols
                 _debugMissionRegistry.UnregisterMission(coopGroupName);
             }
 
+            if (!IsNullOrWhiteSpace(session.ExtendedLobbyId))
+            {
+                ResetExtendedLobbyAfterMission(session.ExtendedLobbyId);
+            }
+
+            CloseSpectatableMission(null, coopGroupName);
             MissionRuntimeRegistry.MarkCoopMissionEnded(coopGroupName);
 
             try

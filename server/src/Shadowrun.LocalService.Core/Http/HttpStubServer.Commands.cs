@@ -111,6 +111,9 @@ namespace Shadowrun.LocalService.Core.Http
                 });
             }
 
+            // Capture Boston Recompiled capability headers if present on this request.
+            CaptureClientCapabilityHeaders(request, callerAccountId);
+
             // Common & Player endpoints (credential-verified session)
             if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(relative, "Capabilities", StringComparison.OrdinalIgnoreCase))
@@ -118,6 +121,13 @@ namespace Shadowrun.LocalService.Core.Http
                 var caps = _commandService.GetCapabilities(callerAccountId, authMethod);
                 caps["ok"] = true;
                 return NoStoreJsonResponse(200, caps);
+            }
+
+            // Extended new-client routes (Spectate, 4v1 MatchLobbies, Game Master, Custom Levels, Party Capabilities)
+            var extendedResponse = TryServeExtendedCommandRoutes(request, method, relative, callerAccountId, authMethod);
+            if (extendedResponse != null)
+            {
+                return extendedResponse;
             }
 
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)

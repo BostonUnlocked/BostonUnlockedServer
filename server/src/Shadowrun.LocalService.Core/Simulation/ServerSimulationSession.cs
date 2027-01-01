@@ -24,6 +24,7 @@ using SRO.Core.Compatibility.Logging;
 using SRO.Core.Compatibility.Math;
 using SRO.Core.Compatibility.Utilities;
 using Shadowrun.LocalService.Core.AILogic;
+using Shadowrun.LocalService.Core.Levels;
 using Shadowrun.LocalService.Core.Persistence;
 
 namespace Shadowrun.LocalService.Core.Simulation
@@ -68,6 +69,41 @@ namespace Shadowrun.LocalService.Core.Simulation
         private readonly object _missionStartSync = new object();
         private bool _missionPlayStarted;
         private int _executedCommandSequence;
+        private bool _isAdversarialMode;
+        private bool _isGameMasterMode;
+        private bool _encounterGatedAdversary = true;
+        private bool _isPausedByGm;
+        private ulong _adversaryPlayerId;
+
+        public bool IsAdversarialMode
+        {
+            get { return _isAdversarialMode; }
+            set { _isAdversarialMode = value; }
+        }
+
+        public bool IsGameMasterMode
+        {
+            get { return _isGameMasterMode; }
+            set { _isGameMasterMode = value; }
+        }
+
+        public bool EncounterGatedAdversary
+        {
+            get { return _encounterGatedAdversary; }
+            set { _encounterGatedAdversary = value; }
+        }
+
+        public bool IsPausedByGm
+        {
+            get { return _isPausedByGm; }
+            set { _isPausedByGm = value; }
+        }
+
+        public ulong AdversaryPlayerId
+        {
+            get { return _adversaryPlayerId; }
+            set { _adversaryPlayerId = value; }
+        }
 
         private ServerSimulationSession(
             RequestLogger logger,
@@ -368,9 +404,20 @@ namespace Shadowrun.LocalService.Core.Simulation
             var jsonAdapter = new JsonCompositeFileAdapter(staticDataDir, "json");
             var staticData = StaticDataInstance.Load(StaticDataLoader.CreateForClient(jsonAdapter)).StaticData;
 
-            var missionDefinition = ResolveMissionDefinition(staticData, mapName);
-
-            var levelData = LoadLevelData(streamingAssetsDir, missionDefinition);
+            MissionDefinition missionDefinition = null;
+            ILevelData levelData = null;
+            if (CustomLevelRegistry.IsCustomMapName(mapName) && CustomLevelRegistry.Shared != null)
+            {
+                CustomLevelRegistry.Shared.TryLoadForSimulation(mapName, staticData, out missionDefinition, out levelData);
+            }
+            if (missionDefinition == null)
+            {
+                missionDefinition = ResolveMissionDefinition(staticData, mapName);
+            }
+            if (levelData == null)
+            {
+                levelData = LoadLevelData(streamingAssetsDir, missionDefinition);
+            }
 
             var matchConfiguration = MissionSerializer.DeserializeMatchConfiguration(compressedMatchConfiguration, staticData.MetagameplayData);
 
@@ -862,7 +909,35 @@ namespace Shadowrun.LocalService.Core.Simulation
                 return false;
             }
 
-            return control.PlayerId == playerId;
+            if (control.PlayerId != playerId)
+            {
+                return false;
+            }
+
+            // GM pause blocks runner actions (Team 0) while allowing GM to continue staging
+            if (_isPausedByGm && _isGameMasterMode && playerId != _adversaryPlayerId)
+            {
+                return false;
+            }
+
+            // Encounter-gated Adversarial Mode: block commands for unalerted hostile groups
+            if (_isAdversarialMode && !_isGameMasterMode && _encounterGatedAdversary && _encounterActivationTracker != null)
+            {
+                TeamComponent teamComp;
+                if (_gameworld.EntitySystem.TryGetComponent<TeamComponent>(entity, out teamComp) && teamComp != null && teamComp.TeamID != 0)
+                {
+                    string groupKey;
+                    if (!_encounterActivationTracker.IsEntityGroupEngaged(entity, out groupKey))
+                    {
+                        if (!_encounterActivationTracker.TryEngageEntityFromCurrentPlayerVisibility(entity, out groupKey))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            return true;
         }
 
         internal bool TryReassignDisconnectedPlayerControl(ulong disconnectedPlayerId, out ulong reassignedToPlayerId, out int reassignedAgentCount)
@@ -877,59 +952,131 @@ namespace Shadowrun.LocalService.Core.Simulation
 
             try
             {
-                var controlComponents = _gameworld.EntitySystem
-                    .GetAllComponents<ControlComponent>()
-                    .Where(c => c != null && !c.IsAIControlled && c.PlayerId != 0UL)
-                    .ToList();
-
-                if (controlComponents.Count == 0)
+                var teamInfo = _gameworld.EntitySystem.GetComponent<TeamInfoComponent>(EnvironmentEntity.Instance);
+                var entitiesWithControl = GetAllTeamEntitiesWithControl(teamInfo);
+                if (entitiesWithControl.Count == 0)
                 {
                     return false;
                 }
 
-                var allExistingPlayers = controlComponents
-                    .Select(c => c.PlayerId)
-                    .Distinct(AoTUlongComparer.Instance)
-                    .ToList();
+                // Determine which teams the departing player belonged to
+                var departingEntitiesByTeam = new Dictionary<int, List<Entity>>();
+                var remainingHumansByTeam = new Dictionary<int, List<ulong>>();
 
-                allExistingPlayers.Remove(disconnectedPlayerId);
-
-                try
+                for (var i = 0; i < entitiesWithControl.Count; i++)
                 {
-                    var teamInfo = _gameworld.EntitySystem.GetComponent<TeamInfoComponent>(EnvironmentEntity.Instance);
-                    if (teamInfo != null)
+                    var ent = entitiesWithControl[i];
+                    ControlComponent ctrl;
+                    if (!_gameworld.EntitySystem.TryGetComponent<ControlComponent>(ent, out ctrl) || ctrl == null || ctrl.IsAIControlled || ctrl.PlayerId == 0UL)
                     {
-                        foreach (var team in teamInfo)
+                        continue;
+                    }
+
+                    TeamComponent tc;
+                    var tid = (_gameworld.EntitySystem.TryGetComponent<TeamComponent>(ent, out tc) && tc != null) ? tc.TeamID : 0;
+
+                    if (ctrl.PlayerId == disconnectedPlayerId)
+                    {
+                        List<Entity> list;
+                        if (!departingEntitiesByTeam.TryGetValue(tid, out list))
                         {
-                            if (team != null)
+                            list = new List<Entity>();
+                            departingEntitiesByTeam[tid] = list;
+                        }
+                        list.Add(ent);
+                    }
+                    else
+                    {
+                        List<ulong> rem;
+                        if (!remainingHumansByTeam.TryGetValue(tid, out rem))
+                        {
+                            rem = new List<ulong>();
+                            remainingHumansByTeam[tid] = rem;
+                        }
+                        if (!rem.Contains(ctrl.PlayerId))
+                        {
+                            rem.Add(ctrl.PlayerId);
+                        }
+                    }
+                }
+
+                if (teamInfo != null)
+                {
+                    foreach (var team in teamInfo)
+                    {
+                        if (team == null)
+                        {
+                            continue;
+                        }
+                        if (team.HumanPlayers != null && team.HumanPlayers.Contains(disconnectedPlayerId))
+                        {
+                            team.RemoveHumanPlayer(disconnectedPlayerId);
+                            // In Adversarial / GM mode, if a non-0 team has no remaining human players, revert it to AI!
+                            if (team.ID != 0 && (team.HumanPlayers == null || !team.HumanPlayers.Any()))
                             {
-                                team.RemoveHumanPlayer(disconnectedPlayerId);
+                                SetTeamAiControlled(team, true);
                             }
                         }
                     }
                 }
-                catch
-                {
-                }
 
-                if (!allExistingPlayers.Any())
-                {
-                    return false;
-                }
-
-                var nextPlayerId = allExistingPlayers.First();
                 var reassigned = 0;
-                for (var i = 0; i < controlComponents.Count; i++)
+                foreach (var kvp in departingEntitiesByTeam)
                 {
-                    var control = controlComponents[i];
-                    if (control.PlayerId == disconnectedPlayerId)
+                    var tid = kvp.Key;
+                    var ents = kvp.Value;
+                    List<ulong> remainingOnSameTeam;
+                    if (remainingHumansByTeam.TryGetValue(tid, out remainingOnSameTeam) && remainingOnSameTeam != null && remainingOnSameTeam.Count > 0)
                     {
-                        control.PlayerId = nextPlayerId;
-                        reassigned++;
+                        var nextPlayerId = remainingOnSameTeam[0];
+                        for (var i = 0; i < ents.Count; i++)
+                        {
+                            ControlComponent ctrl;
+                            if (_gameworld.EntitySystem.TryGetComponent<ControlComponent>(ents[i], out ctrl) && ctrl != null)
+                            {
+                                ctrl.PlayerId = nextPlayerId;
+                                reassigned++;
+                            }
+                        }
+                        reassignedToPlayerId = nextPlayerId;
+                    }
+                    else if (tid != 0)
+                    {
+                        // Adversary/GM disconnected: revert all living units on this hostile team back to server AI!
+                        for (var i = 0; i < ents.Count; i++)
+                        {
+                            _gameworld.EntitySystem.RemoveComponent<ControlComponent>(ents[i]);
+                            _gameworld.EntitySystem.AddComponent<ControlComponent>(ents[i], ControlComponent.CreateForAI());
+                            var isLiving = true;
+                            try
+                            {
+                                CharacterStateComponent cs;
+                                if (_gameworld.EntitySystem.TryGetComponent<CharacterStateComponent>(ents[i], out cs) && cs != null)
+                                {
+                                    if (cs.Despawned || !cs.Active)
+                                    {
+                                        isLiving = false;
+                                    }
+                                }
+                                AttributeBackedStatusValueContainer sv;
+                                if (isLiving && _gameworld.EntitySystem.TryGetComponent<AttributeBackedStatusValueContainer>(ents[i], out sv)
+                                    && sv != null && sv.DoesContain(458753UL) && sv[458753UL].Value <= 0f)
+                                {
+                                    isLiving = false;
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            if (isLiving && _encounterActivationTracker != null && teamInfo != null)
+                            {
+                                _encounterActivationTracker.Spawn(ents[i], teamInfo[tid]);
+                            }
+                            reassigned++;
+                        }
                     }
                 }
 
-                reassignedToPlayerId = nextPlayerId;
                 reassignedAgentCount = reassigned;
                 return reassigned > 0;
             }

@@ -501,9 +501,12 @@ namespace Shadowrun.LocalService.Host
 			var accountConnectionTerminator = new AccountConnectionTerminator();
 			var debugApiEnabled = _writeConsole && _options.EnableDebugApi;
 			var activeMissionDebugRegistry = debugApiEnabled ? new ActiveMissionDebugRegistry() : null;
+			new Shadowrun.LocalService.Core.Levels.CustomLevelRegistry(_options, _logger);
 			var commandService = new ServerCommandService(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator);
-			var httpServer = new HttpStubServer(_options, _logger, userStore, sessionIdentityMap, null, hubPresenceRegistry, null, commandService);
+			var httpServer = new HttpStubServer(_options, _logger, userStore, sessionIdentityMap, null, hubPresenceRegistry, null, commandService, accountConnectionTerminator);
 			var aplayStub = new APlayTcpStub(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator, activeMissionDebugRegistry);
+			aplayStub.AttachCommandService(commandService);
+			commandService.AttachExtendedMissionRuntime(aplayStub);
 			var photonStub = new PhotonProxyTcpStub(_options, _logger, userStore, sessionIdentityMap, characterStatePushBroker, hubPresenceRegistry, accountConnectionTerminator, commandService);
 			var debugHttpServer = debugApiEnabled
 				? new LocalDebugHttpServer(_options, _logger, userStore, activeMissionDebugRegistry, characterStatePushBroker)

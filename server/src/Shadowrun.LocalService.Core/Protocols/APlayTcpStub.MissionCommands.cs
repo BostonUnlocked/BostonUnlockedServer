@@ -514,6 +514,7 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             SendRawFrame(stream, peer, PrefixLength(followPathCore), "echoed GameworldCommunicationObject FollowPath from MissionCommand");
             BroadcastToCoopMissionPeers(currentCoopGroupName, peer, PrefixLength(followPathCore), "echoed GameworldCommunicationObject FollowPath from MissionCommand (coop bcast)");
+            RecordAndFanoutFollowPath(peer, currentCoopGroupName, request.AgentId.Value, request.TargetX.Value, request.TargetY.Value);
 
             TryBroadcastAiTurnActions(stream, peer, currentCoopGroupName, gameworldEntityId, responseMsgNoBase + 3, aiActions, simulationSession);
             SendPendingLootPreviews(simulationSession, stream, peer, responseMsgNoBase + 900, currentCoopGroupName, activeIdentityHash, activeIdentityGuid, activeCareerIndex);
@@ -670,6 +671,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             var activateCore = BuildCoreDirectSystem(1, BuildApSharedFieldEvent(5, gameworldEntityId, 2, activatePayload), responseMsgNoBase + 2);
             SendRawFrame(stream, peer, PrefixLength(activateCore), "echoed GameworldCommunicationObject ActivateActiveSkill from MissionCommand");
             BroadcastToCoopMissionPeers(currentCoopGroupName, peer, PrefixLength(activateCore), "echoed GameworldCommunicationObject ActivateActiveSkill from MissionCommand (coop bcast)");
+            RecordAndFanoutActivateSkill(peer, currentCoopGroupName, request.WeaponIndex.Value, request.SkillIndex.Value, request.SkillId.Value, request.AgentId.Value, request.TargetX.Value, request.TargetY.Value, seed0, seed1, seed2, seed3);
 
             _logger.Log(new
             {
@@ -771,6 +773,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         var followCore = BuildCoreDirectSystem(1, BuildApSharedFieldEvent(5, gameworldEntityId, 1, followPayload), baseMessageNumber + (ulong)i);
                         SendRawFrame(stream, peer, PrefixLength(followCore), "sim: AI FollowPath (agentId=" + aiAction.AgentId + ", x=" + aiAction.TargetX + ", y=" + aiAction.TargetY + ")");
                         BroadcastToCoopMissionPeers(currentCoopGroupName, peer, PrefixLength(followCore), "sim: AI FollowPath (coop bcast) (agentId=" + aiAction.AgentId + ")");
+                        RecordAndFanoutFollowPath(peer, currentCoopGroupName, aiAction.AgentId, aiAction.TargetX, aiAction.TargetY);
                         continue;
                     }
 
@@ -807,6 +810,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                         SendRawFrame(stream, peer, PrefixLength(activateCore), "sim: AI ActivateActiveSkill (agentId=" + aiAction.AgentId + ", skillId=" + aiAction.SkillId + ")");
                         BroadcastToCoopMissionPeers(currentCoopGroupName, peer, PrefixLength(activateCore), "sim: AI ActivateActiveSkill (coop bcast) (agentId=" + aiAction.AgentId + ", skillId=" + aiAction.SkillId + ")");
                     }
+                    RecordAndFanoutActivateSkill(peer, currentCoopGroupName, aiAction.WeaponIndex, aiAction.SkillIndex, aiAction.SkillId, aiAction.AgentId, aiAction.TargetX, aiAction.TargetY, seed0, seed1, seed2, seed3);
                 }
             }
             catch (Exception ex)
@@ -949,6 +953,7 @@ namespace Shadowrun.LocalService.Core.Protocols
 
             var coopGroupNameForLeave = currentCoopGroupName;
             string coopSessionMapName = null;
+            var skipCampaignRewards = Levels.CustomLevelRegistry.IsCustomMapName(currentMissionMapName);
             if (!IsNullOrWhiteSpace(coopGroupNameForLeave))
             {
                 try
@@ -957,10 +962,16 @@ namespace Shadowrun.LocalService.Core.Protocols
                     {
                         CoopMissionSessionState coopSession;
                         if (_coopMissionSessions.TryGetValue(coopGroupNameForLeave, out coopSession)
-                            && coopSession != null
-                            && !IsNullOrWhiteSpace(coopSession.MapName))
+                            && coopSession != null)
                         {
-                            coopSessionMapName = coopSession.MapName;
+                            if (!IsNullOrWhiteSpace(coopSession.MapName))
+                            {
+                                coopSessionMapName = coopSession.MapName;
+                            }
+                            if (coopSession.SkipCampaignRewards)
+                            {
+                                skipCampaignRewards = true;
+                            }
                         }
                     }
                 }
@@ -995,7 +1006,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             var missionStateAfterLeave = StoryMissionstate.ReadyToReceiveRewards.ToString();
             var missionStatePersisted = false;
 
-            if (!leavingMidMission && isVictory && _userStore != null)
+            if (!skipCampaignRewards && !leavingMidMission && isVictory && _userStore != null)
             {
                 try
                 {
@@ -1112,7 +1123,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             string[] lootItemIds = new string[0];
             string[] lootTables = new string[0];
             var lootItemChanges = new List<ItemChange>();
-            if (simulationSession != null)
+            if (!skipCampaignRewards && simulationSession != null)
             {
                 try
                 {
@@ -1259,7 +1270,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                 });
             }
 
-            var resolvedMissionReward = !leavingMidMission
+            var resolvedMissionReward = (!skipCampaignRewards && !leavingMidMission)
                 ? _missionRewardService.ResolveMissionReward("Rewards", completedMapName, missionOutcome)
                 : new MissionReward
                 {
@@ -1268,13 +1279,13 @@ namespace Shadowrun.LocalService.Core.Protocols
                     ItemChanges = new ItemChange[0],
                 };
 
-            if (lootItemChanges != null && lootItemChanges.Count > 0)
+            if (!skipCampaignRewards && lootItemChanges != null && lootItemChanges.Count > 0)
             {
                 resolvedMissionReward = _missionRewardService.MergeRewardItemChanges(resolvedMissionReward, lootItemChanges);
             }
 
             var deactivatedUnlocks = new string[0];
-            if (!leavingMidMission && isVictory)
+            if (!skipCampaignRewards && !leavingMidMission && isVictory)
             {
                 deactivatedUnlocks = _missionRewardService.ResolveUnlockDeactivationsOnVictory(completedMapName);
             }
@@ -1293,7 +1304,7 @@ namespace Shadowrun.LocalService.Core.Protocols
                 });
             }
 
-            if (_userStore != null)
+            if (!skipCampaignRewards && _userStore != null)
             {
                 var rewardApplication = rewardSlot != null
                     ? _missionRewardService.Apply(rewardSlot, resolvedMissionReward, deactivatedUnlocks)
@@ -1396,6 +1407,7 @@ namespace Shadowrun.LocalService.Core.Protocols
             {
                 // Mirror SRO mission-side leave signaling so remaining coop clients get onLeaveMission for the departed participant.
                 BroadcastToCoopMissionPeers(coopGroupNameForLeave, peer, PrefixLength(leaveCore), "sent GameworldCommunicationObject LeaveMission (coop bcast, participantId=" + participantId + ")");
+                RecordAndFanoutLeaveMission(null, coopGroupNameForLeave, participantId);
             }
 
             var stopCore = BuildCoreDirectSystem(1, BuildApSharedFieldEvent(5, gameworldEntityId, 0, new byte[0]), responseMsgNoBase + 14);

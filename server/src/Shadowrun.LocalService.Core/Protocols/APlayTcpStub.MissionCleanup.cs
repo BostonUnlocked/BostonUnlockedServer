@@ -301,6 +301,8 @@ namespace Shadowrun.LocalService.Core.Protocols
             var missionInstanceId = sessionState != null ? sessionState.MissionInstanceId : null;
             var endSummary = BuildMissionEndSummary(simulationSession);
 
+            CloseSpectatableMission(peer, null);
+
             if (simulationSession != null)
             {
                 try

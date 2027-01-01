@@ -62,17 +62,58 @@ namespace Shadowrun.LocalService.Core.Simulation
 
                 if (!team.AIControlled)
                 {
-                    _logger.Log(new
+                    // In Encounter-Gated Adversarial Mode, auto-skip hostile human team turns if zero units are alerted yet
+                    if (_isAdversarialMode && !_isGameMasterMode && _encounterGatedAdversary && team.ID != 0)
                     {
-                        ts = RequestLogger.UtcNowIso(),
-                        type = "sim",
-                        peer = _peer,
-                        missionInstanceId = _missionInstanceId,
-                        action = "skip-ai",
-                        status = "current-team-not-ai",
-                        teamId = team.ID,
-                    });
-                    break;
+                        AiTurnAction standbyEndAction;
+                        if (TryAutoSkipUnengagedAdversaryTurn(team, out standbyEndAction))
+                        {
+                            if (standbyEndAction != null)
+                            {
+                                actions.Add(standbyEndAction);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // In Hybrid GM Mode, a human-controlled hostile team may still have AI-controlled
+                    // units (e.g. spawned with aiControlled=true). If no human-controlled activatable
+                    // units remain on this team, let the server AI run the remaining AI-controlled units.
+                    var allowHybridGmAi = false;
+                    if (_isGameMasterMode && team.ID != 0 && _turnObserver.CurrentActivatableMembers != null && _turnObserver.CurrentActivatableMembers.Length > 0)
+                    {
+                        var hasHumanActivatable = false;
+                        var hasAiActivatable = false;
+                        for (var mi = 0; mi < _turnObserver.CurrentActivatableMembers.Length; mi++)
+                        {
+                            ControlComponent mCtrl;
+                            if (_gameworld.EntitySystem.TryGetComponent<ControlComponent>(_turnObserver.CurrentActivatableMembers[mi], out mCtrl)
+                                && mCtrl != null && mCtrl.IsAIControlled)
+                            {
+                                hasAiActivatable = true;
+                            }
+                            else
+                            {
+                                hasHumanActivatable = true;
+                            }
+                        }
+                        allowHybridGmAi = !hasHumanActivatable && hasAiActivatable;
+                    }
+
+                    if (!allowHybridGmAi)
+                    {
+                        _logger.Log(new
+                        {
+                            ts = RequestLogger.UtcNowIso(),
+                            type = "sim",
+                            peer = _peer,
+                            missionInstanceId = _missionInstanceId,
+                            action = "skip-ai",
+                            status = "current-team-not-ai",
+                            teamId = team.ID,
+                        });
+                        break;
+                    }
                 }
 
                 AiTurnAction action;
@@ -159,6 +200,14 @@ namespace Shadowrun.LocalService.Core.Simulation
             for (var memberIndex = 0; memberIndex < activatableMembers.Length; memberIndex++)
             {
                 var candidate = activatableMembers[memberIndex];
+                // Never hijack a human-controlled actor (e.g. direct-controlled GM unit on a hybrid team).
+                ControlComponent candidateControl;
+                if (_gameworld != null && _gameworld.EntitySystem != null
+                    && _gameworld.EntitySystem.TryGetComponent<ControlComponent>(candidate, out candidateControl)
+                    && candidateControl != null && !candidateControl.IsAIControlled)
+                {
+                    continue;
+                }
                 string candidateSpawnManagerTag;
                 PortedAiAgent candidateAgent;
                 if (_encounterActivationTracker != null

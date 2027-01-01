@@ -2303,6 +2303,21 @@ namespace Shadowrun.LocalService.Core.Protocols
                 if (_accountConnectionTerminator != null)
                 {
                     _accountConnectionTerminator.Register(accountId, "photon", state.ConnectionHash, state.Endpoint, state.Client, state.Stream);
+                    var supersededPhoton = _accountConnectionTerminator.TerminateOtherConnections(accountId, "photon", state.ConnectionHash);
+                    if (supersededPhoton != null && supersededPhoton.Requested > 0)
+                    {
+                        _logger.Log(new
+                        {
+                            ts = RequestLogger.UtcNowIso(),
+                            type = "account-connection-superseded",
+                            protocol = "photon",
+                            accountId = accountId,
+                            peer = state.Endpoint,
+                            connectionHash = state.ConnectionHash,
+                            terminatedRequested = supersededPhoton.Requested,
+                            terminatedClosed = supersededPhoton.Closed,
+                        });
+                    }
                 }
                 var isOnline = _chatAndFriends != null && _chatAndFriends.IsAccountOnline(accountId);
                 if (!wasOnline && isOnline)

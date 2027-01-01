@@ -30,6 +30,7 @@ public sealed class LocalServiceOptions
         DebugApiToken = null;
         GatewayAuthSecret = Environment.GetEnvironmentVariable("SRO_GATEWAY_AUTH_SECRET");
         AllowInsecureOpenAdminApi = false;
+        RequireAdminForExtendedFeatures = ReadBoolFromEnvironment("SRO_REQUIRE_ADMIN_FOR_EXTENDED_FEATURES", true);
         PhotonStrictAuthDisconnectOnBlockedMutation = ReadBoolFromEnvironment("SRO_PHOTON_STRICT_AUTH", false);
 
         EnableAiLogic = DefaultEnableAiLogic;
@@ -81,6 +82,7 @@ public sealed class LocalServiceOptions
     public string DebugApiToken { get; set; }
     public string GatewayAuthSecret { get; set; }
     public bool AllowInsecureOpenAdminApi { get; set; }
+    public bool RequireAdminForExtendedFeatures { get; set; }
     public bool PhotonStrictAuthDisconnectOnBlockedMutation { get; set; }
     public bool UseSqlite { get; set; }
     public bool MigrateJsonToSqlite { get; set; }
@@ -91,6 +93,11 @@ public sealed class LocalServiceOptions
     {
         get { return _dataDir; }
         set { _dataDir = value; }
+    }
+
+    public string CustomLevelsDir
+    {
+        get { return Path.Combine(_dataDir, "custom-levels"); }
     }
 
     public string LocalServiceRoot

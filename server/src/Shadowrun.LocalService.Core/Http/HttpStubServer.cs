@@ -30,6 +30,7 @@ namespace Shadowrun.LocalService.Core.Http
         private readonly HubPresenceRegistry _hubPresenceRegistry;
         private readonly PasswordResetService _passwordResetService;
         private readonly ServerCommandService _commandService;
+        private readonly AccountConnectionTerminator _accountConnectionTerminator;
         private readonly object _statusPageCacheLock = new object();
         private readonly object _missionNameCacheLock = new object();
         private string _cachedStatusPageHtml;
@@ -92,12 +93,27 @@ namespace Shadowrun.LocalService.Core.Http
             HubPresenceRegistry hubPresenceRegistry,
             IPasswordResetEmailSender passwordResetEmailSender,
             ServerCommandService commandService)
+            : this(options, logger, userStore, sessionIdentityMap, playerInfoRepository, hubPresenceRegistry, passwordResetEmailSender, commandService, null)
+        {
+        }
+
+        public HttpStubServer(
+            LocalServiceOptions options,
+            RequestLogger logger,
+            LocalUserStore userStore,
+            ISessionIdentityMap sessionIdentityMap,
+            IPlayerInfoRepository playerInfoRepository,
+            HubPresenceRegistry hubPresenceRegistry,
+            IPasswordResetEmailSender passwordResetEmailSender,
+            ServerCommandService commandService,
+            AccountConnectionTerminator accountConnectionTerminator)
         {
             _options = options;
             _logger = logger;
             _userStore = userStore ?? new LocalUserStore(options, logger);
             _sessionIdentityMap = sessionIdentityMap ?? new InMemorySessionIdentityMap();
             _hubPresenceRegistry = hubPresenceRegistry;
+            _accountConnectionTerminator = accountConnectionTerminator;
             _commandService = commandService ?? new ServerCommandService(
                 _options,
                 _logger,
@@ -105,7 +121,7 @@ namespace Shadowrun.LocalService.Core.Http
                 _sessionIdentityMap,
                 CharacterStatePushBroker.Shared,
                 _hubPresenceRegistry,
-                null);
+                _accountConnectionTerminator);
 
             var emailConfig = PasswordResetEmailConfig.Load(_options, _logger);
             var emailSender = passwordResetEmailSender ?? new ResendPasswordResetEmailSender(emailConfig, _logger);
