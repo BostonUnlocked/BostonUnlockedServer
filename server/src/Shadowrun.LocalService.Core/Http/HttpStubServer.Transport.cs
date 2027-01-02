@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
@@ -11,6 +12,8 @@ namespace Shadowrun.LocalService.Core.Http
         private const int MaxHttpHeaderBytes = 64 * 1024;
         private const int MaxHttpBodyBytes = 1024 * 1024;
         private const int MaxCustomLevelHttpBodyBytes = 16 * 1024 * 1024;
+        private const int DefaultBodyReadDeadlineMs = 10000;
+        private const int CustomLevelBodyReadDeadlineMs = 25000;
 
         private static HttpRequest ReadSingleRequest(NetworkStream stream)
         {
@@ -99,8 +102,13 @@ namespace Shadowrun.LocalService.Core.Http
                 }
             }
 
-            var effectiveMaxBody = (!string.IsNullOrEmpty(path)
-                && path.IndexOf("/CommandSystem/Api/v1/CustomLevels", StringComparison.OrdinalIgnoreCase) >= 0)
+            var normalizedPath = (path ?? string.Empty).TrimEnd('/');
+            var isCustomLevelUpload = string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(normalizedPath, "/CommandSystem/Api/v1/CustomLevels", StringComparison.OrdinalIgnoreCase);
+            string authHeader;
+            var hasAuthHeader = headers.TryGetValue("Authorization", out authHeader) && !IsNullOrWhiteSpace(authHeader);
+
+            var effectiveMaxBody = (isCustomLevelUpload && hasAuthHeader)
                 ? MaxCustomLevelHttpBodyBytes
                 : MaxHttpBodyBytes;
 
@@ -112,21 +120,39 @@ namespace Shadowrun.LocalService.Core.Http
             var bodyBytes = new byte[0];
             if (contentLength > 0)
             {
-                bodyBytes = new byte[contentLength];
-                var already = all.Length - headerEnd;
-                if (already > 0)
+                var deadlineMs = isCustomLevelUpload ? CustomLevelBodyReadDeadlineMs : DefaultBodyReadDeadlineMs;
+                var sw = Stopwatch.StartNew();
+                var initialCap = Math.Min(contentLength, 65536);
+                using (var bodyMs = new MemoryStream(initialCap))
                 {
-                    var toCopy = Math.Min(contentLength, already);
-                    Buffer.BlockCopy(all, headerEnd, bodyBytes, 0, toCopy);
-                    var remaining = contentLength - toCopy;
+                    var already = all.Length - headerEnd;
+                    var copied = 0;
+                    if (already > 0)
+                    {
+                        copied = Math.Min(contentLength, already);
+                        bodyMs.Write(all, headerEnd, copied);
+                    }
+                    var remaining = contentLength - copied;
                     if (remaining > 0)
                     {
-                        ReadExact(stream, bodyBytes, toCopy, remaining);
+                        var chunk = new byte[Math.Min(remaining, 32768)];
+                        while (remaining > 0)
+                        {
+                            if (sw.ElapsedMilliseconds > deadlineMs)
+                            {
+                                throw new InvalidOperationException("HTTP body read deadline exceeded");
+                            }
+                            var toRead = Math.Min(chunk.Length, remaining);
+                            var n = stream.Read(chunk, 0, toRead);
+                            if (n <= 0)
+                            {
+                                throw new IOException("Unexpected EOF while reading HTTP body");
+                            }
+                            bodyMs.Write(chunk, 0, n);
+                            remaining -= n;
+                        }
                     }
-                }
-                else
-                {
-                    ReadExact(stream, bodyBytes, 0, contentLength);
+                    bodyBytes = bodyMs.ToArray();
                 }
             }
 

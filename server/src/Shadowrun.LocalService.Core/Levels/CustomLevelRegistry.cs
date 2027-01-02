@@ -28,6 +28,7 @@ namespace Shadowrun.LocalService.Core.Levels
         public string LightingPreset { get; set; }
         public string BaseLevelPack { get; set; }
         public string OriginalLevel { get; set; }
+        public string OriginalMission { get; set; }
         public string[] SupportedModes { get; set; }
         public string PackSha12 { get; set; }
         public int PackSizeBytes { get; set; }
@@ -40,6 +41,8 @@ namespace Shadowrun.LocalService.Core.Levels
         public const string CustomMapPrefix = "custom:";
         public const int MaxLevelsPerAuthor = 50;
         public const int MaxLevelsPerAdmin = 500;
+        public const long MaxDiskBytesPerAuthor = 128L * 1024L * 1024L;
+        public const long MaxDiskBytesPerAdmin = 512L * 1024L * 1024L;
 
         public static CustomLevelRegistry Shared { get; private set; }
 
@@ -52,7 +55,7 @@ namespace Shadowrun.LocalService.Core.Levels
         private static JavaScriptSerializer CreateSerializer()
         {
             var s = new JavaScriptSerializer();
-            s.MaxJsonLength = int.MaxValue;
+            s.MaxJsonLength = 32 * 1024 * 1024;
             return s;
         }
 
@@ -299,33 +302,72 @@ namespace Shadowrun.LocalService.Core.Levels
             var nowIso = RequestLogger.UtcNowIso();
             CustomLevelMetadata meta;
 
-            lock (_lock)
-            {
-                var existing = GetMetadata(compile.LevelId);
-                if (existing != null && !CanCallerModify(existing, authorAccountId, isAdmin))
-                {
-                    return new Dictionary<string, object>
-                    {
-                        { "ok", false },
-                        { "code", "Forbidden" },
-                        { "message", "You do not own this custom level." },
-                    };
-                }
+            // Pre-compute byte payload outside lock and stage files to temp dir so disk I/O never stalls readers
+            var sourceBytes = Encoding.UTF8.GetBytes(sourceJson ?? string.Empty);
+            var mapDataBytes = Encoding.UTF8.GetBytes(compile.MapDataJson ?? string.Empty);
+            var missionBytes = Encoding.UTF8.GetBytes(compile.MissionJson ?? string.Empty);
+            var sceneBytes = Encoding.UTF8.GetBytes(compile.SceneJson ?? string.Empty);
+            var packBytes = compile.BrPackBytes ?? new byte[0];
+            var incomingTotalBytes = (long)sourceBytes.Length + mapDataBytes.Length + missionBytes.Length + sceneBytes.Length + packBytes.Length;
 
-                if (existing == null)
+            string stageDir = null;
+            try
+            {
+                if (!Directory.Exists(_rootDir)) Directory.CreateDirectory(_rootDir);
+                stageDir = Path.Combine(_rootDir, ".stage_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(stageDir);
+                File.WriteAllBytes(Path.Combine(stageDir, "source.brlevel.json"), sourceBytes);
+                File.WriteAllBytes(Path.Combine(stageDir, "mapdata.json"), mapDataBytes);
+                File.WriteAllBytes(Path.Combine(stageDir, "mission.json"), missionBytes);
+                File.WriteAllBytes(Path.Combine(stageDir, "scene.json"), sceneBytes);
+                File.WriteAllBytes(Path.Combine(stageDir, "pack.brpack"), packBytes);
+            }
+            catch (Exception ex)
+            {
+                TryDeleteDirectoryQuiet(stageDir);
+                return new Dictionary<string, object>
                 {
-                    var authorLevels = ListLevels(authorAccountId, false);
+                    { "ok", false },
+                    { "code", "StorageFailed" },
+                    { "message", "Failed to stage compiled custom level: " + ex.Message },
+                };
+            }
+
+            try
+            {
+                lock (_lock)
+                {
+                    var existing = GetMetadata(compile.LevelId);
+                    if (existing != null && !CanCallerModify(existing, authorAccountId, isAdmin))
+                    {
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "code", "Forbidden" },
+                            { "message", "You do not own this custom level." },
+                        };
+                    }
+
+                    var authorLevels = ListLevels(authorAccountId, isAdmin);
                     var ownedCount = 0;
+                    long ownedDiskBytes = 0;
                     var authorStr = authorAccountId.ToString("D");
                     for (var i = 0; i < authorLevels.Count; i++)
                     {
-                        if (string.Equals(authorLevels[i].AuthorAccountId, authorStr, StringComparison.OrdinalIgnoreCase))
+                        var al = authorLevels[i];
+                        if (!string.Equals(al.AuthorAccountId, authorStr, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (!string.Equals(al.LevelId, compile.LevelId, StringComparison.OrdinalIgnoreCase))
                         {
                             ownedCount++;
+                            ownedDiskBytes += GetDirectorySizeBytes(GetLevelDir(al.LevelId));
                         }
                     }
+
                     var cap = isAdmin ? MaxLevelsPerAdmin : MaxLevelsPerAuthor;
-                    if (ownedCount >= cap)
+                    if (existing == null && ownedCount >= cap)
                     {
                         return new Dictionary<string, object>
                         {
@@ -334,14 +376,16 @@ namespace Shadowrun.LocalService.Core.Levels
                             { "message", string.Format("Custom level limit ({0}) reached.", cap) },
                         };
                     }
-                }
 
-                try
-                {
-                    var dir = GetLevelDir(compile.LevelId);
-                    if (!Directory.Exists(dir))
+                    var diskCap = isAdmin ? MaxDiskBytesPerAdmin : MaxDiskBytesPerAuthor;
+                    if (ownedDiskBytes + incomingTotalBytes > diskCap)
                     {
-                        Directory.CreateDirectory(dir);
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "code", "QuotaExceeded" },
+                            { "message", "Custom level storage quota exceeded." },
+                        };
                     }
 
                     meta = new CustomLevelMetadata
@@ -352,7 +396,7 @@ namespace Shadowrun.LocalService.Core.Levels
                         Description = compile.Description,
                         AuthorAccountId = existing != null && !IsNullOrWhiteSpace(existing.AuthorAccountId)
                             ? existing.AuthorAccountId
-                            : authorAccountId.ToString("D"),
+                            : authorStr,
                         AuthorDisplayName = existing != null && !IsNullOrWhiteSpace(existing.AuthorDisplayName)
                             ? existing.AuthorDisplayName
                             : (authorDisplayName ?? string.Empty),
@@ -363,29 +407,46 @@ namespace Shadowrun.LocalService.Core.Levels
                         LightingPreset = compile.LightingPreset,
                         BaseLevelPack = compile.BaseLevelPack ?? string.Empty,
                         OriginalLevel = compile.OriginalLevel ?? string.Empty,
+                        OriginalMission = compile.OriginalMission ?? string.Empty,
                         SupportedModes = compile.SupportedModes,
                         PackSha12 = compile.PackSha12,
-                        PackSizeBytes = compile.BrPackBytes != null ? compile.BrPackBytes.Length : 0,
+                        PackSizeBytes = packBytes.Length,
                         CreatedUtc = existing != null && !IsNullOrWhiteSpace(existing.CreatedUtc) ? existing.CreatedUtc : nowIso,
                         UpdatedUtc = nowIso,
                     };
 
-                    File.WriteAllText(Path.Combine(dir, "source.brlevel.json"), sourceJson, Encoding.UTF8);
-                    File.WriteAllText(Path.Combine(dir, "mapdata.json"), compile.MapDataJson, Encoding.UTF8);
-                    File.WriteAllText(Path.Combine(dir, "mission.json"), compile.MissionJson, Encoding.UTF8);
-                    File.WriteAllText(Path.Combine(dir, "scene.json"), compile.SceneJson, Encoding.UTF8);
-                    File.WriteAllBytes(Path.Combine(dir, "pack.brpack"), compile.BrPackBytes);
-                    File.WriteAllText(Path.Combine(dir, "meta.json"), Json.Serialize(meta), Encoding.UTF8);
-                }
-                catch (Exception ex)
-                {
-                    return new Dictionary<string, object>
+                    File.WriteAllText(Path.Combine(stageDir, "meta.json"), Json.Serialize(meta), Encoding.UTF8);
+
+                    var dir = GetLevelDir(compile.LevelId);
+                    var backupDir = dir + ".bak_" + Guid.NewGuid().ToString("N");
+                    try
                     {
-                        { "ok", false },
-                        { "code", "StorageFailed" },
-                        { "message", "Failed to save compiled custom level: " + ex.Message },
-                    };
+                        if (Directory.Exists(dir))
+                        {
+                            Directory.Move(dir, backupDir);
+                        }
+                        Directory.Move(stageDir, dir);
+                        stageDir = null;
+                        TryDeleteDirectoryQuiet(backupDir);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!Directory.Exists(dir) && Directory.Exists(backupDir))
+                        {
+                            try { Directory.Move(backupDir, dir); } catch { }
+                        }
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "code", "StorageFailed" },
+                            { "message", "Failed to save compiled custom level: " + ex.Message },
+                        };
+                    }
                 }
+            }
+            finally
+            {
+                TryDeleteDirectoryQuiet(stageDir);
             }
 
             if (_logger != null)
@@ -514,27 +575,54 @@ namespace Shadowrun.LocalService.Core.Levels
                 }
 
                 var meta = GetMetadata(id);
-                var serializer = new SceneObjectDataFileSerializer<Level>(JsonFxSerializerProvider.Current, new FileSystem());
-                var serializableLevel = serializer.LoadFromFile(mapDataPath);
-                if (serializableLevel == null)
+                Level serializableLevel;
+                try
                 {
+                    var serializer = new SceneObjectDataFileSerializer<Level>(JsonFxSerializerProvider.Current, new FileSystem());
+                    serializableLevel = serializer.LoadFromFile(mapDataPath);
+                    if (serializableLevel == null)
+                    {
+                        return false;
+                    }
+                    levelData = LevelData.CreateFromSerializableLevel(CustomMapPrefix + id, serializableLevel);
+                }
+                catch (Exception ex)
+                {
+                    if (_logger != null)
+                    {
+                        _logger.Log(new
+                        {
+                            ts = RequestLogger.UtcNowIso(),
+                            type = "custom-level-load-failed",
+                            levelId = id,
+                            error = ex.Message,
+                        });
+                    }
+                    levelData = null;
                     return false;
                 }
 
-                levelData = LevelData.CreateFromSerializableLevel(CustomMapPrefix + id, serializableLevel);
-
-                // Prefer matching the original campaign MissionDefinition when BaseLevelPack/OriginalLevel is set
+                // Prefer matching exact OriginalMission (m.Name) first, then BaseLevelPack/OriginalLevel (m.Level), then default template
                 MissionDefinition templateMission = null;
                 if (staticData != null && staticData.Globals != null && staticData.Globals.MissionData != null && staticData.Globals.MissionData.MissionDefinitions != null)
                 {
-                    var matchKey = meta != null && !IsNullOrWhiteSpace(meta.BaseLevelPack)
-                        ? meta.BaseLevelPack.Trim()
-                        : (meta != null && !IsNullOrWhiteSpace(meta.OriginalLevel) ? meta.OriginalLevel.Trim() : string.Empty);
-                    if (!IsNullOrWhiteSpace(matchKey))
+                    var origMission = meta != null && !IsNullOrWhiteSpace(meta.OriginalMission) ? meta.OriginalMission.Trim() : string.Empty;
+                    if (!IsNullOrWhiteSpace(origMission))
                     {
                         templateMission = staticData.Globals.MissionData.MissionDefinitions.FirstOrDefault(m =>
-                            m != null && (string.Equals(m.Level, matchKey, StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(m.Name, matchKey, StringComparison.OrdinalIgnoreCase)));
+                            m != null && string.Equals(m.Name, origMission, StringComparison.OrdinalIgnoreCase));
+                    }
+                    if (templateMission == null)
+                    {
+                        var matchKey = meta != null && !IsNullOrWhiteSpace(meta.BaseLevelPack)
+                            ? meta.BaseLevelPack.Trim()
+                            : (meta != null && !IsNullOrWhiteSpace(meta.OriginalLevel) ? meta.OriginalLevel.Trim() : string.Empty);
+                        if (!IsNullOrWhiteSpace(matchKey))
+                        {
+                            templateMission = staticData.Globals.MissionData.MissionDefinitions.FirstOrDefault(m =>
+                                m != null && (string.Equals(m.Level, matchKey, StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(m.Name, matchKey, StringComparison.OrdinalIgnoreCase)));
+                        }
                     }
                     if (templateMission == null)
                     {
@@ -579,6 +667,7 @@ namespace Shadowrun.LocalService.Core.Levels
                 { "lightingPreset", m.LightingPreset ?? "NeonNight" },
                 { "baseLevelPack", m.BaseLevelPack ?? string.Empty },
                 { "originalLevel", m.OriginalLevel ?? string.Empty },
+                { "originalMission", m.OriginalMission ?? string.Empty },
                 { "supportedModes", m.SupportedModes ?? new[] { "Coop", "Adversarial", "GM" } },
                 { "packSha12", m.PackSha12 ?? string.Empty },
                 { "packSizeBytes", m.PackSizeBytes },
@@ -590,6 +679,36 @@ namespace Shadowrun.LocalService.Core.Levels
         private string GetLevelDir(string sanitizedId)
         {
             return Path.Combine(_rootDir, sanitizedId);
+        }
+
+        private static long GetDirectorySizeBytes(string dir)
+        {
+            if (IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return 0;
+            long total = 0;
+            try
+            {
+                var files = Directory.GetFiles(dir);
+                for (var i = 0; i < files.Length; i++)
+                {
+                    try { total += new FileInfo(files[i]).Length; } catch { }
+                }
+            }
+            catch
+            {
+            }
+            return total;
+        }
+
+        private static void TryDeleteDirectoryQuiet(string dir)
+        {
+            if (IsNullOrWhiteSpace(dir)) return;
+            try
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
+            catch
+            {
+            }
         }
 
         private static bool IsNullOrWhiteSpace(string value)

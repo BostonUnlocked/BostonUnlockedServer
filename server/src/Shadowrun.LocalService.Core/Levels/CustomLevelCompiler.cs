@@ -30,6 +30,7 @@ namespace Shadowrun.LocalService.Core.Levels
         public string LightingPreset { get; set; }
         public string BaseLevelPack { get; set; }
         public string OriginalLevel { get; set; }
+        public string OriginalMission { get; set; }
         public string[] SupportedModes { get; set; }
         public string MapDataJson { get; set; }
         public string MissionJson { get; set; }
@@ -46,6 +47,18 @@ namespace Shadowrun.LocalService.Core.Levels
         public const int MaxProps = 2048;
         public const int MaxEnemySpawns = 512;
         public const int MaxPlayerSpawns = 32;
+        public const int MaxCampaignSpawns = 1024;
+        public const int MaxWaves = 256;
+        public const int MaxGroupsPerWave = 32;
+        public const int MaxInteractions = 256;
+        public const int MaxAreaCellsPerZone = MaxGridSize * MaxGridSize;
+        public const int MaxTeams = 16;
+        public const int MaxPois = 256;
+        public const int MaxTicks = 128;
+        public const int MaxObjectives = 512;
+        public const int MaxVictoryConditions = 32;
+        public const int MaxCatalogEntries = 2048;
+        public const int MaxCompiledOutputBytes = 32 * 1024 * 1024;
         public const float DefaultCellLength = 1.0f;
 
         // Official clockwise 8-neighbor order starting from West: W, NW, N, NE, E, SE, S, SW
@@ -60,7 +73,7 @@ namespace Shadowrun.LocalService.Core.Levels
         private static JavaScriptSerializer CreateSerializer()
         {
             var s = new JavaScriptSerializer();
-            s.MaxJsonLength = int.MaxValue;
+            s.MaxJsonLength = 32 * 1024 * 1024;
             return s;
         }
 
@@ -128,11 +141,6 @@ namespace Shadowrun.LocalService.Core.Levels
             var levelId = SanitizeLevelId(rawId);
             if (IsNullOrWhiteSpace(levelId))
             {
-                var orig = GetString(meta, "originalLevel") ?? GetString(meta, "baseLevelPack");
-                levelId = SanitizeLevelId(orig);
-            }
-            if (IsNullOrWhiteSpace(levelId))
-            {
                 levelId = "lvl_" + Guid.NewGuid().ToString("N").Substring(0, 10);
             }
 
@@ -149,6 +157,7 @@ namespace Shadowrun.LocalService.Core.Levels
 
             var baseLevelPack = GetString(meta, "baseLevelPack") ?? string.Empty;
             var originalLevel = GetString(meta, "originalLevel") ?? baseLevelPack;
+            var originalMission = GetString(meta, "originalMission") ?? string.Empty;
 
             var supportedModes = GetStringArray(meta, "supportedModes");
             if (supportedModes.Length == 0) supportedModes = new[] { "Coop", "Adversarial", "GM" };
@@ -232,22 +241,44 @@ namespace Shadowrun.LocalService.Core.Levels
                 if (p == null) continue;
                 var px = GetInt(p, "x", 0);
                 var py = GetInt(p, "y", 0);
+                var pKind = GetString(p, "kind") ?? "static_prop";
+                var isInterProp = string.Equals(pKind, "interactive_prop", StringComparison.OrdinalIgnoreCase);
+
+                if (!isInterProp && (px < 0 || px >= width || py < 0 || py >= height))
+                {
+                    continue;
+                }
+
+                var ac = isInterProp ? 0 : ParseCoverValue(p.ContainsKey("autoCover") ? p["autoCover"] : null);
+                var abw = isInterProp ? false : GetBool(p, "autoBlockWalk", ac > 0);
+                var abl = isInterProp ? false : GetBool(p, "autoBlockLos", ac >= 2);
                 if (px >= 0 && px < width && py >= 0 && py < height)
                 {
                     var idx = py * width + px;
                     if (!isVoid[idx])
                     {
-                        var ac = ParseCoverValue(p.ContainsKey("autoCover") ? p["autoCover"] : null);
                         if (ac > cover[idx]) cover[idx] = ac;
-                        if (GetBool(p, "autoBlockWalk", ac > 0)) walkable[idx] = false;
-                        if (GetBool(p, "autoBlockLos", ac >= 2)) blocksLos[idx] = true;
+                        if (abw) walkable[idx] = false;
+                        if (abl) blocksLos[idx] = true;
                     }
                 }
 
-                sceneProps.Add(CloneDict(p));
+                var scaleVal = GetFloat(p, "scale", 1.0f);
+                if (scaleVal < 0.25f || scaleVal > 4.0f) scaleVal = 1.0f;
+                sceneProps.Add(new Dictionary<string, object>
+                {
+                    { "assetId", (GetString(p, "assetId") ?? "ammo_crate").Trim() },
+                    { "x", px },
+                    { "y", py },
+                    { "rotation", GetFloat(p, "rotation", 0.0f) },
+                    { "scale", scaleVal },
+                    { "yOffset", GetFloat(p, "yOffset", 0.0f) },
+                    { "cover", ac },
+                    { "blocksLos", abl },
+                    { "isDoor", GetBool(p, "isDoor", false) },
+                });
 
-                var pKind = GetString(p, "kind") ?? "static_prop";
-                if (string.Equals(pKind, "interactive_prop", StringComparison.OrdinalIgnoreCase))
+                if (isInterProp)
                 {
                     var order = p.ContainsKey("spawnOrder") ? GetInt(p, "spawnOrder", nextAutoSpawnOrder) : nextAutoSpawnOrder++;
                     var fid = "Spawnpoint:CustomProp_" + (i + 1).ToString(CultureInfo.InvariantCulture);
@@ -264,12 +295,21 @@ namespace Shadowrun.LocalService.Core.Levels
             }
 
             var spawnsList = GetList(root, "spawns") ?? new ArrayList();
+            if (spawnsList.Count + mergedSpawns.Count > MaxCampaignSpawns)
+            {
+                result.Error = string.Format("Too many spawns ({0} > {1}).", spawnsList.Count + mergedSpawns.Count, MaxCampaignSpawns);
+                return result;
+            }
             for (var i = 0; i < spawnsList.Count; i++)
             {
                 var sp = spawnsList[i] as Dictionary<string, object>;
                 if (sp == null) continue;
                 var px = GetInt(sp, "x", 0);
                 var py = GetInt(sp, "y", 0);
+                if (!sp.ContainsKey("spawnOrder") && (px < 0 || px >= width || py < 0 || py >= height))
+                {
+                    continue;
+                }
                 var order = sp.ContainsKey("spawnOrder") ? GetInt(sp, "spawnOrder", nextAutoSpawnOrder) : nextAutoSpawnOrder++;
                 var fid = "Spawnpoint:Custom_" + (i + 1).ToString(CultureInfo.InvariantCulture);
                 var fguid = string.Format(CultureInfo.InvariantCulture, "custom-spawn-{0}-{1}-{2}", i + 1, px, py);
@@ -300,6 +340,14 @@ namespace Shadowrun.LocalService.Core.Levels
             var teamsList = GetList(root, "teams") ?? new ArrayList();
             var catData = GetDict(root, "catalogData") ?? new Dictionary<string, object>();
             var formatFlags = GetDict(root, "campaignFormatFlags") ?? new Dictionary<string, object>();
+
+            // Explicit collection bounds to prevent memory/CPU DoS amplification
+            string boundsErr = ValidateCampaignCollectionCaps(gridDict, wavesMap, interactionsList, objCfg, teamsList, catData);
+            if (!IsNullOrWhiteSpace(boundsErr))
+            {
+                result.Error = boundsErr;
+                return result;
+            }
 
             // 1. Build Official SRO Level object (mapdata.json)
             var baseLevel = TryLoadBaselineLevel(streamingAssetsLevelsDir, baseLevelPack, originalLevel);
@@ -366,6 +414,15 @@ namespace Shadowrun.LocalService.Core.Levels
 
             var missionJson = Json.Serialize(missionDict);
             var sceneJson = Json.Serialize(sceneDict);
+            long combinedBytes = (long)Encoding.UTF8.GetByteCount(mapDataJson)
+                + Encoding.UTF8.GetByteCount(missionJson)
+                + Encoding.UTF8.GetByteCount(sceneJson);
+            if (combinedBytes > MaxCompiledOutputBytes)
+            {
+                result.Error = string.Format("Compiled level output exceeds limit ({0} > {1} bytes).", combinedBytes, MaxCompiledOutputBytes);
+                return result;
+            }
+
             var brPackBytes = BuildBrPackZip(missionJson, sceneJson);
             var sha12 = ComputeSha12(brPackBytes);
 
@@ -379,6 +436,7 @@ namespace Shadowrun.LocalService.Core.Levels
             result.LightingPreset = lightingPreset;
             result.BaseLevelPack = baseLevelPack;
             result.OriginalLevel = originalLevel;
+            result.OriginalMission = originalMission;
             result.SupportedModes = supportedModes;
             result.MapDataJson = mapDataJson;
             result.MissionJson = missionJson;
@@ -389,20 +447,74 @@ namespace Shadowrun.LocalService.Core.Levels
             return result;
         }
 
+        private static string ValidateCampaignCollectionCaps(
+            Dictionary<string, object> gridDict,
+            Dictionary<string, object> wavesMap,
+            ArrayList interactionsList,
+            Dictionary<string, object> objCfg,
+            ArrayList teamsList,
+            Dictionary<string, object> catData)
+        {
+            if (teamsList.Count > MaxTeams) return string.Format("Too many teams ({0} > {1}).", teamsList.Count, MaxTeams);
+            if (wavesMap.Count > MaxWaves) return string.Format("Too many waves/managers ({0} > {1}).", wavesMap.Count, MaxWaves);
+            foreach (var kv in wavesMap)
+            {
+                var wd = kv.Value as Dictionary<string, object>;
+                var grps = wd != null ? GetList(wd, "groups") : null;
+                if (grps != null && grps.Count > MaxGroupsPerWave)
+                    return string.Format("Too many spawn groups in wave '{0}' ({1} > {2}).", kv.Key, grps.Count, MaxGroupsPerWave);
+            }
+            if (interactionsList.Count > MaxInteractions) return string.Format("Too many interaction zones ({0} > {1}).", interactionsList.Count, MaxInteractions);
+            for (var i = 0; i < interactionsList.Count; i++)
+            {
+                var iv = interactionsList[i] as Dictionary<string, object>;
+                var area = iv != null ? GetList(iv, "area") : null;
+                if (area != null && area.Count > MaxAreaCellsPerZone)
+                    return string.Format("Interaction zone area too large ({0} > {1}).", area.Count, MaxAreaCellsPerZone);
+            }
+            var pois = GetList(objCfg, "pointsOfInterest");
+            if (pois != null && pois.Count > MaxPois) return string.Format("Too many POIs ({0} > {1}).", pois.Count, MaxPois);
+            var ticks = GetList(objCfg, "tickTriggers");
+            if (ticks != null && ticks.Count > MaxTicks) return string.Format("Too many tick triggers ({0} > {1}).", ticks.Count, MaxTicks);
+            var objTrigs = GetList(objCfg, "objectiveTriggers");
+            if (objTrigs != null && objTrigs.Count > MaxObjectives) return string.Format("Too many objective triggers ({0} > {1}).", objTrigs.Count, MaxObjectives);
+            var vcs = GetList(objCfg, "victoryConditions");
+            if (vcs != null && vcs.Count > MaxVictoryConditions) return string.Format("Too many victory conditions ({0} > {1}).", vcs.Count, MaxVictoryConditions);
+            var lockedVis = GetList(gridDict, "lockedVisibleCells");
+            if (lockedVis != null && lockedVis.Count > MaxGridSize * MaxGridSize) return "Too many lockedVisibleCells.";
+            var actTpls = GetDict(catData, "actorTemplates");
+            if (actTpls != null && actTpls.Count > MaxCatalogEntries) return string.Format("Too many actor templates ({0} > {1}).", actTpls.Count, MaxCatalogEntries);
+            var weapons = GetList(catData, "weapons");
+            if (weapons != null && weapons.Count > MaxCatalogEntries) return string.Format("Too many weapons ({0} > {1}).", weapons.Count, MaxCatalogEntries);
+            return null;
+        }
+
+        private static bool IsSafeSingleSegmentName(string candidate)
+        {
+            if (IsNullOrWhiteSpace(candidate) || candidate.Length > 64) return false;
+            for (var i = 0; i < candidate.Length; i++)
+            {
+                var c = candidate[i];
+                var ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return !IsReservedWindowsDeviceName(candidate);
+        }
+
         private static Level TryLoadBaselineLevel(string streamingAssetsLevelsDir, string baseLevelPack, string originalLevel)
         {
             if (IsNullOrWhiteSpace(streamingAssetsLevelsDir)) return null;
             var candidate = !IsNullOrWhiteSpace(baseLevelPack) ? baseLevelPack.Trim() : (originalLevel ?? string.Empty).Trim();
-            if (IsNullOrWhiteSpace(candidate)) return null;
-            // Reject any path traversal characters
-            if (candidate.IndexOf('/') >= 0 || candidate.IndexOf('\\') >= 0 || candidate.IndexOf("..", StringComparison.Ordinal) >= 0)
-            {
-                return null;
-            }
-            var mapPath = Path.Combine(Path.Combine(streamingAssetsLevelsDir, candidate), "mapdata.json");
-            if (!File.Exists(mapPath)) return null;
+            if (!IsSafeSingleSegmentName(candidate)) return null;
             try
             {
+                var rootFull = Path.GetFullPath(streamingAssetsLevelsDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                var mapPath = Path.GetFullPath(Path.Combine(Path.Combine(rootFull, candidate), "mapdata.json"));
+                if (!mapPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+                if (!File.Exists(mapPath)) return null;
                 var serializer = new SceneObjectDataFileSerializer<Level>(JsonFxSerializerProvider.Current, new FileSystem());
                 return serializer.LoadFromFile(mapPath);
             }
@@ -603,8 +715,21 @@ namespace Shadowrun.LocalService.Core.Levels
                 }
             }
 
+            // Pre-scan all explicit Spawnpoint:<N> IDs so newly synthesized IDs never collide or bleed baseline data
+            var usedSpIds = new HashSet<int>();
+            var maxParsedSpId = 0;
+            for (var i = 0; i < mergedSpawns.Count; i++)
+            {
+                int parsedSid;
+                if (TryParsePrefixedInt(GetString(mergedSpawns[i].Data, "id") ?? string.Empty, "Spawnpoint:", out parsedSid))
+                {
+                    usedSpIds.Add(parsedSid);
+                    if (parsedSid > maxParsedSpId) maxParsedSpId = parsedSid;
+                }
+            }
+
             var nextMgrId = 1;
-            var nextSpId = 1;
+            var nextSpId = maxParsedSpId + 1;
             var spawnManagers = new List<SpawnmanagerDefinition>();
 
             for (var mi = 0; mi < mgrOrder.Count; mi++)
@@ -649,7 +774,7 @@ namespace Shadowrun.LocalService.Core.Levels
                         glist = new List<SpawnpointDefinition>();
                         groupsByIdx[gidx] = glist;
                     }
-                    glist.Add(BuildOfficialSpawnpoint(spData, spSrc, baseSpawnsById, ref nextSpId));
+                    glist.Add(BuildOfficialSpawnpoint(spData, spSrc, baseSpawnsById, usedSpIds, ref nextSpId));
                 }
 
                 var rawGroups = wdef != null ? GetList(wdef, "groups") : null;
@@ -991,21 +1116,26 @@ namespace Shadowrun.LocalService.Core.Levels
             Dictionary<string, object> sp,
             Dictionary<string, object> spSrc,
             Dictionary<int, SpawnpointDefinition> baseSpawnsById,
+            HashSet<int> usedSpIds,
             ref int nextSpId)
         {
             var rawId = GetString(sp, "id") ?? string.Empty;
             int parsedId;
-            if (!TryParsePrefixedInt(rawId, "Spawnpoint:", out parsedId))
+            var hasExplicitId = TryParsePrefixedInt(rawId, "Spawnpoint:", out parsedId);
+            if (!hasExplicitId)
             {
+                while (usedSpIds != null && usedSpIds.Contains(nextSpId)) nextSpId++;
                 parsedId = nextSpId++;
+                if (usedSpIds != null) usedSpIds.Add(parsedId);
             }
             else if (parsedId >= nextSpId)
             {
                 nextSpId = parsedId + 1;
             }
 
+            // Only enrich from baseline when this spawnpoint carries an explicit original Spawnpoint:<N> ID
             SpawnpointDefinition baseSp = null;
-            if (baseSpawnsById != null) baseSpawnsById.TryGetValue(parsedId, out baseSp);
+            if (hasExplicitId && baseSpawnsById != null) baseSpawnsById.TryGetValue(parsedId, out baseSp);
 
             StatusValueCondition cond = null;
             var condDict = GetDict(sp, "condition");
@@ -1084,7 +1214,9 @@ namespace Shadowrun.LocalService.Core.Levels
                 var wd = kvp.Value as Dictionary<string, object>;
                 if (wd == null) continue;
                 var groupsList = GetList(wd, "groups");
-                var groupsArr = groupsList != null ? groupsList.ToArray() : new object[0];
+                var groupsArr = groupsList != null
+                    ? groupsList.ToArray()
+                    : new object[] { new Dictionary<string, object> { { "index", 0 }, { "weight", 1.0 }, { "spawn_activities", new object[0] }, { "death_activities", new object[0] } } };
                 spawnManagersOut[kvp.Key] = new Dictionary<string, object>
                 {
                     { "death_activities", (GetList(wd, "deathActivities") ?? new ArrayList()).ToArray() },
@@ -1254,14 +1386,18 @@ namespace Shadowrun.LocalService.Core.Levels
 
             if (hasExt)
             {
+                var tmplVal = GetULong(item, "templateId", 0UL);
+                var roleStr = GetString(item, "roleName") ?? string.Empty;
+                var inferRole = !isP && !isH && !string.Equals(kindStr, "interactive_prop", StringComparison.OrdinalIgnoreCase)
+                    && tmplVal == 0UL && !IsNullOrWhiteSpace(roleStr);
                 spOut["condition"] = item.ContainsKey("condition") ? item["condition"] : null;
                 spOut["death_activities"] = (GetList(item, "deathActivities") ?? new ArrayList()).ToArray();
                 spOut["difficulty_offset"] = GetInt(item, "difficultyOffset", 0);
                 spOut["group_idx"] = GetInt(item, "groupIdx", 0);
                 spOut["henchman_spawn"] = isH;
                 spOut["is_lieutenant"] = GetBool(item, "isLieutenant", false);
-                spOut["is_role_spawn"] = GetBool(item, "isRoleSpawn", false);
-                spOut["role_name"] = GetString(item, "roleName") ?? string.Empty;
+                spOut["is_role_spawn"] = item.ContainsKey("isRoleSpawn") ? GetBool(item, "isRoleSpawn", inferRole) : inferRole;
+                spOut["role_name"] = roleStr;
             }
             return spOut;
         }
@@ -1411,9 +1547,10 @@ namespace Shadowrun.LocalService.Core.Levels
                 var scale = GetFloat(p, "scale", 1.0f);
                 if (scale < 0.25f || scale > 4.0f) scale = 1.0f;
 
-                var autoCover = ParseCoverValue(p.ContainsKey("autoCover") ? p["autoCover"] : null);
-                var autoBlockWalk = GetBool(p, "autoBlockWalk", autoCover > 0);
-                var autoBlockLos = GetBool(p, "autoBlockLos", autoCover >= 2);
+                var isInterProp = string.Equals(GetString(p, "kind"), "interactive_prop", StringComparison.OrdinalIgnoreCase);
+                var autoCover = isInterProp ? 0 : ParseCoverValue(p.ContainsKey("autoCover") ? p["autoCover"] : null);
+                var autoBlockWalk = isInterProp ? false : GetBool(p, "autoBlockWalk", autoCover > 0);
+                var autoBlockLos = isInterProp ? false : GetBool(p, "autoBlockLos", autoCover >= 2);
                 var idx = py * width + px;
                 if (!isVoid[idx])
                 {
@@ -1422,19 +1559,26 @@ namespace Shadowrun.LocalService.Core.Levels
                     if (autoBlockLos) blocksLos[idx] = true;
                 }
 
-                var propCopy = CloneDict(p);
-                propCopy["assetId"] = assetId.Trim();
-                propCopy["x"] = px;
-                propCopy["y"] = py;
-                propCopy["rotation"] = rot;
-                propCopy["scale"] = scale;
-                propCopy["cover"] = autoCover;
-                propCopy["blocksLos"] = autoBlockLos;
-                sanitizedProps.Add(propCopy);
-
-                if (string.Equals(GetString(p, "kind"), "interactive_prop", StringComparison.OrdinalIgnoreCase))
+                sanitizedProps.Add(new Dictionary<string, object>
                 {
-                    interactiveProps.Add(propCopy);
+                    { "assetId", assetId.Trim() },
+                    { "x", px },
+                    { "y", py },
+                    { "rotation", rot },
+                    { "scale", scale },
+                    { "yOffset", GetFloat(p, "yOffset", 0.0f) },
+                    { "cover", autoCover },
+                    { "blocksLos", autoBlockLos },
+                    { "isDoor", GetBool(p, "isDoor", false) },
+                });
+
+                if (isInterProp)
+                {
+                    var ipCopy = CloneDict(p);
+                    ipCopy["assetId"] = assetId.Trim();
+                    ipCopy["x"] = px;
+                    ipCopy["y"] = py;
+                    interactiveProps.Add(ipCopy);
                 }
             }
 
@@ -1587,6 +1731,14 @@ namespace Shadowrun.LocalService.Core.Levels
 
             var missionJson = Json.Serialize(missionDict);
             var sceneJson = Json.Serialize(sceneDict);
+            long combinedBytes = (long)Encoding.UTF8.GetByteCount(mapDataJson)
+                + Encoding.UTF8.GetByteCount(missionJson)
+                + Encoding.UTF8.GetByteCount(sceneJson);
+            if (combinedBytes > MaxCompiledOutputBytes)
+            {
+                result.Error = string.Format("Compiled level output exceeds limit ({0} > {1} bytes).", combinedBytes, MaxCompiledOutputBytes);
+                return result;
+            }
             var brPackBytes = BuildBrPackZip(missionJson, sceneJson);
             var sha12 = ComputeSha12(brPackBytes);
 
@@ -1600,6 +1752,7 @@ namespace Shadowrun.LocalService.Core.Levels
             result.LightingPreset = lightingPreset;
             result.BaseLevelPack = string.Empty;
             result.OriginalLevel = string.Empty;
+            result.OriginalMission = string.Empty;
             result.SupportedModes = supportedModes;
             result.MapDataJson = mapDataJson;
             result.MissionJson = missionJson;
@@ -1699,36 +1852,6 @@ namespace Shadowrun.LocalService.Core.Levels
                 });
             }
 
-            // Include Layer 3 interactive props & doors
-            for (var i = 0; i < interactiveProps.Count; i++)
-            {
-                var ip = interactiveProps[i];
-                var px = GetInt(ip, "x", 0);
-                var py = GetInt(ip, "y", 0);
-                playerPoints.Add(new SpawnpointDefinition
-                {
-                    ID = nextSpawnPointId++,
-                    Priority = 0,
-                    Position = new SerializableIntVector2 { X = px, Y = py },
-                    ViewDirection = new SerializableIntVector2 { X = 0, Y = 1 },
-                    Template = GetULong(ip, "templateId", 721597UL),
-                    IsPlayerSpawn = false,
-                    IsHenchmanSpawn = false,
-                    IsRoleSpawn = false,
-                    RoleName = string.Empty,
-                    UniqueGameObjectIdentifier = GetString(ip, "guid") ?? ("custom_int_" + nextSpawnPointId.ToString(CultureInfo.InvariantCulture)),
-                    SpawnPointId = GetString(ip, "spawnpointId") ?? ("custom_int_" + nextSpawnPointId.ToString(CultureInfo.InvariantCulture)),
-                    InteractionObjectOverride = GetBool(ip, "interactionObjectOverride", true),
-                    InteractionSkillId = GetInt(ip, "interactionSkill", 90006),
-                    BlockedGridCells = ParseVec2Array(GetList(ip, "blockedCells")),
-                    DeathActivities = ParseActivityRefs(GetList(ip, "deathActivities")),
-                    OnActivatedActivities = ParseActivityRefs(GetList(ip, "onActivate")),
-                    OnDeactivatedActivities = ParseActivityRefs(GetList(ip, "onDeactivate")),
-                    OnSpawnActivities = new ActivityRef[0],
-                    StatusValueDependentActivities = ParseStatusValueDependentActivities(GetList(ip, "statusActivities")),
-                });
-            }
-
             spawnManagers.Add(new SpawnmanagerDefinition
             {
                 Id = "CustomPlayerSpawnManager",
@@ -1752,6 +1875,61 @@ namespace Shadowrun.LocalService.Core.Levels
                     },
                 },
             });
+
+            var nextManagerId = 2;
+
+            // Dedicated non-player SpawnManager for Layer 3 interactive props & doors (Team 1)
+            if (interactiveProps.Count > 0)
+            {
+                var interPoints = new List<SpawnpointDefinition>();
+                for (var i = 0; i < interactiveProps.Count; i++)
+                {
+                    var ip = interactiveProps[i];
+                    var px = GetInt(ip, "x", 0);
+                    var py = GetInt(ip, "y", 0);
+                    var curId = nextSpawnPointId++;
+                    interPoints.Add(new SpawnpointDefinition
+                    {
+                        ID = curId,
+                        Priority = 0,
+                        Position = new SerializableIntVector2 { X = px, Y = py },
+                        ViewDirection = new SerializableIntVector2 { X = 0, Y = 1 },
+                        Template = GetULong(ip, "templateId", 721597UL),
+                        IsPlayerSpawn = false,
+                        IsHenchmanSpawn = false,
+                        IsRoleSpawn = false,
+                        RoleName = string.Empty,
+                        UniqueGameObjectIdentifier = GetString(ip, "guid") ?? ("custom_int_" + curId.ToString(CultureInfo.InvariantCulture)),
+                        SpawnPointId = GetString(ip, "spawnpointId") ?? ("custom_int_" + curId.ToString(CultureInfo.InvariantCulture)),
+                        InteractionObjectOverride = GetBool(ip, "interactionObjectOverride", true),
+                        InteractionSkillId = GetInt(ip, "interactionSkill", 90006),
+                        BlockedGridCells = ParseVec2Array(GetList(ip, "blockedCells")),
+                        DeathActivities = ParseActivityRefs(GetList(ip, "deathActivities")),
+                        OnActivatedActivities = ParseActivityRefs(GetList(ip, "onActivate")),
+                        OnDeactivatedActivities = ParseActivityRefs(GetList(ip, "onDeactivate")),
+                        OnSpawnActivities = new ActivityRef[0],
+                        StatusValueDependentActivities = ParseStatusValueDependentActivities(GetList(ip, "statusActivities")),
+                    });
+                }
+                var interMgrId = nextManagerId++;
+                spawnManagers.Add(new SpawnmanagerDefinition
+                {
+                    Id = "CustomInteractivePropsManager",
+                    ID = interMgrId,
+                    Team = 1,
+                    SuspendedOnStart = false,
+                    OneShotTrigger = true,
+                    TurnPhase = TurnPhase.StartMission,
+                    Position = interPoints[0].Position,
+                    InCombatAfterSpawn = false,
+                    Delay = 0,
+                    DeathActivities = new ActivityRef[0],
+                    SpawngroupDefinitions = new[]
+                    {
+                        new SpawngroupDefinition { ID = interMgrId * 100 + 1, Weight = 100, SpawnActivities = new ActivityRef[0], SpawnpointDefinitions = interPoints.ToArray() },
+                    },
+                });
+            }
 
             // Group enemies by wave name
             var enemyGroups = new Dictionary<string, List<Dictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
@@ -1797,12 +1975,14 @@ namespace Shadowrun.LocalService.Core.Levels
 
             var needRoundTicker = string.Equals(victoryMode, "survive_only", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase);
+            var isClearThenExtract = string.Equals(victoryMode, "clear_then_extract", StringComparison.OrdinalIgnoreCase);
+            var activeEnemyWaveCount = 0;
 
-            var nextManagerId = 2;
             foreach (var kvp in enemyGroups)
             {
                 var groupItems = kvp.Value;
                 if (groupItems.Count == 0) continue;
+                activeEnemyWaveCount++;
                 var wcfg = GetDict(wavesMap, kvp.Key);
                 var trigType = wcfg != null ? (GetString(wcfg, "triggerType") ?? "StartMission") : "StartMission";
                 var teamId = GetInt(groupItems[0], "teamId", 2);
@@ -1854,6 +2034,10 @@ namespace Shadowrun.LocalService.Core.Levels
                 }
 
                 var deathActs = new List<ActivityRef>();
+                if (isClearThenExtract)
+                {
+                    deathActs.Add(MakeNumericActivity(393243UL, new[] { new KeyValuePair<string, float>("StatusValueId", 524396f), new KeyValuePair<string, float>("Delta", 1f) }));
+                }
                 List<string> deps;
                 if (deathUnlocksByWave.TryGetValue(kvp.Key, out deps))
                 {
@@ -1978,6 +2162,39 @@ namespace Shadowrun.LocalService.Core.Levels
                 }
             }
 
+            // Custom Trigger Rules (objectives.triggerRules)
+            var customRules = GetList(objCfg, "triggerRules");
+            if (customRules != null)
+            {
+                for (var ri = 0; ri < customRules.Count && ri < 32; ri++)
+                {
+                    var rd = customRules[ri] as Dictionary<string, object>;
+                    if (rd == null) continue;
+                    var cond = GetString(rd, "condition") ?? "round_reached";
+                    var act = GetString(rd, "action") ?? "unlock_extraction";
+                    ActivityRef ruleAct = null;
+                    if (string.Equals(act, "unlock_extraction", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ruleAct = MakeStringActivity(393246UL, "TriggerId", "GOTO:Final");
+                    }
+                    else if (string.Equals(act, "win_mission", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ruleAct = MakeNumericActivity(393249UL, new[] { new KeyValuePair<string, float>("TeamA", 0f) });
+                    }
+                    else if (string.Equals(act, "spawn_wave", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var tw = GetString(rd, "targetWave");
+                        if (!IsNullOrWhiteSpace(tw)) ruleAct = MakeStringActivity(393246UL, "TriggerId", "CustomEnemy_" + tw.Trim());
+                    }
+                    if (ruleAct == null) continue;
+                    if (string.Equals(cond, "round_reached", StringComparison.OrdinalIgnoreCase))
+                    {
+                        needRoundTicker = true;
+                        scriptItems.Add(MakeScriptItem("RULE_" + ri.ToString(CultureInfo.InvariantCulture), 524390, ClampInt(GetInt(rd, "round", 3), 1, 30), ruleAct));
+                    }
+                }
+            }
+
             if (needRoundTicker)
             {
 #pragma warning disable 612, 618
@@ -1996,11 +2213,13 @@ namespace Shadowrun.LocalService.Core.Levels
 
             // Extraction Zone
             var extVecs = ParseVec2Array(extractionCells);
-            var extLocked = string.Equals(victoryMode, "clear_then_extract", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase)
+            var extLocked = (isClearThenExtract && activeEnemyWaveCount > 0)
+                || (string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase) && objNodes.Count > 0)
                 || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase);
 
-            if (extVecs.Length > 0 && (extLocked || string.Equals(victoryMode, "extract_only", StringComparison.OrdinalIgnoreCase)))
+            if (extVecs.Length > 0 && (isClearThenExtract || string.Equals(victoryMode, "extract_only", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase)))
             {
                 movementTriggers.Add(new MovementTriggerDefinition
                 {
@@ -2021,7 +2240,11 @@ namespace Shadowrun.LocalService.Core.Levels
                 });
             }
 
-            if (string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase) && objNodes.Count > 0)
+            if (isClearThenExtract && activeEnemyWaveCount > 0)
+            {
+                scriptItems.Add(MakeScriptItem("GOAL:ClearAll", 524396, activeEnemyWaveCount, MakeStringActivity(393246UL, "TriggerId", "GOTO:Final")));
+            }
+            else if (string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase) && objNodes.Count > 0)
             {
                 scriptItems.Add(MakeScriptItem("GOAL:HackAll", 524395, objNodes.Count, MakeStringActivity(393246UL, "TriggerId", "GOTO:Final")));
             }
@@ -2095,7 +2318,10 @@ namespace Shadowrun.LocalService.Core.Levels
             var cellsOut = BuildCompactCellsList(width, height, walkable, cover, blocksLos);
             var victoryMode = GetString(objCfg, "victoryMode") ?? "eliminate_all";
             var requireAllExtract = GetBool(objCfg, "requireAllRunners", true);
+            var surviveRounds = ClampInt(GetInt(objCfg, "surviveRounds", 5), 2, 20);
             var extractionCells = GetList(objCfg, "extractionCells") ?? new ArrayList();
+            var objNodes = GetList(objCfg, "objectiveNodes") ?? new ArrayList();
+            var customRules = GetList(objCfg, "triggerRules") ?? new ArrayList();
 
             var hostileTeams = new List<int> { 2 };
             for (var i = 0; i < enemySpawns.Count; i++)
@@ -2108,14 +2334,14 @@ namespace Shadowrun.LocalService.Core.Levels
             teamsOut.Add(new Dictionary<string, object>
             {
                 { "id", 0 },
-                { "allies", new int[0] },
+                { "allies", new[] { 0, 1 } },
                 { "hostiles", hostileTeams.ToArray() },
                 { "ignored", new int[0] },
             });
             for (var i = 0; i < hostileTeams.Count; i++)
             {
                 var tid = hostileTeams[i];
-                var allies = new List<int>();
+                var allies = new List<int> { tid };
                 for (var j = 0; j < hostileTeams.Count; j++)
                 {
                     if (hostileTeams[j] != tid) allies.Add(hostileTeams[j]);
@@ -2133,6 +2359,8 @@ namespace Shadowrun.LocalService.Core.Levels
             var doorsOut = new List<object>();
             var spawnManagersOut = new Dictionary<string, object>();
             var interactionsOut = new List<object>();
+            var objectivesOut = new List<object>();
+            var tickTriggersOut = new List<object>();
             var sid = 1;
 
             for (var i = 0; i < playerSpawns.Count; i++)
@@ -2141,7 +2369,7 @@ namespace Shadowrun.LocalService.Core.Levels
                 var curSid = sid++;
                 spawnsOut.Add(new Dictionary<string, object>
                 {
-                    { "id", curSid },
+                    { "id", "Spawnpoint:" + curSid.ToString(CultureInfo.InvariantCulture) },
                     { "guid", "custom_player_" + i.ToString(CultureInfo.InvariantCulture) },
                     { "player_spawn", true },
                     { "henchman_spawn", i > 0 || GetBool(ps, "isHenchman", false) },
@@ -2154,23 +2382,6 @@ namespace Shadowrun.LocalService.Core.Levels
                     { "position", new[] { GetInt(ps, "x", 0), GetInt(ps, "y", 0) } },
                     { "view", new[] { GetInt(ps, "facingX", 0), GetInt(ps, "facingY", 1) } },
                 });
-            }
-
-            for (var i = 0; i < interactiveProps.Count; i++)
-            {
-                var ip = interactiveProps[i];
-                var fid = "Spawnpoint:CustomInt_" + sid.ToString(CultureInfo.InvariantCulture);
-                var fguid = "custom_int_" + sid.ToString(CultureInfo.InvariantCulture);
-                sid++;
-                var spE = SerializeCampaignSpawnDict(ip, fid, fguid);
-                spE["manager"] = "CustomPlayerSpawnManager";
-                spawnsOut.Add(spE);
-                if (GetBool(ip, "isDoor", false))
-                {
-                    var dE = SerializeCampaignDoorDict(ip, fid, fguid);
-                    dE["manager"] = "CustomPlayerSpawnManager";
-                    doorsOut.Add(dE);
-                }
             }
 
             spawnManagersOut["CustomPlayerSpawnManager"] = new Dictionary<string, object>
@@ -2186,6 +2397,40 @@ namespace Shadowrun.LocalService.Core.Levels
                 { "death_activities", new object[0] },
             };
 
+            if (interactiveProps.Count > 0)
+            {
+                spawnManagersOut["CustomInteractivePropsManager"] = new Dictionary<string, object>
+                {
+                    { "team", 1 },
+                    { "suspended", false },
+                    { "one_shot", true },
+                    { "turn_phase", "StartMission" },
+                    { "in_combat_after_spawn", false },
+                    { "delay", 0 },
+                    { "groups", new object[] { new Dictionary<string, object> { { "index", 0 }, { "weight", 1.0 }, { "spawn_activities", new object[0] }, { "death_activities", new object[0] } } } },
+                    { "spawn_activities", new object[0] },
+                    { "death_activities", new object[0] },
+                };
+                for (var i = 0; i < interactiveProps.Count; i++)
+                {
+                    var ip = interactiveProps[i];
+                    var curSid = sid++;
+                    var fid = "Spawnpoint:" + curSid.ToString(CultureInfo.InvariantCulture);
+                    var fguid = "custom_int_" + curSid.ToString(CultureInfo.InvariantCulture);
+                    var spE = SerializeCampaignSpawnDict(ip, fid, fguid);
+                    spE["manager"] = "CustomInteractivePropsManager";
+                    spE["team"] = 1;
+                    spawnsOut.Add(spE);
+                    if (GetBool(ip, "isDoor", false))
+                    {
+                        var dE = SerializeCampaignDoorDict(ip, fid, fguid);
+                        dE["manager"] = "CustomInteractivePropsManager";
+                        dE["team"] = 1;
+                        doorsOut.Add(dE);
+                    }
+                }
+            }
+
             var groupedEnemies = new Dictionary<string, List<Dictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
             for (var i = 0; i < enemySpawns.Count; i++)
             {
@@ -2200,22 +2445,66 @@ namespace Shadowrun.LocalService.Core.Levels
                 gl.Add(es);
             }
 
+            var deathUnlocksByWave = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            var objectiveUnlockWaves = new List<string>();
+            foreach (var wkv in groupedEnemies)
+            {
+                var wcfg = GetDict(wavesMap, wkv.Key);
+                var trigType = wcfg != null ? (GetString(wcfg, "triggerType") ?? "StartMission") : "StartMission";
+                var mgrId = "CustomEnemy_" + wkv.Key;
+                if (string.Equals(trigType, "OnWaveEliminated", StringComparison.OrdinalIgnoreCase))
+                {
+                    var srcWave = wcfg != null ? (GetString(wcfg, "sourceWave") ?? "Wave1") : "Wave1";
+                    if (!IsNullOrWhiteSpace(srcWave) && !string.Equals(srcWave, wkv.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        List<string> dl;
+                        if (!deathUnlocksByWave.TryGetValue(srcWave, out dl))
+                        {
+                            dl = new List<string>();
+                            deathUnlocksByWave[srcWave] = dl;
+                        }
+                        dl.Add(mgrId);
+                    }
+                }
+                else if (string.Equals(trigType, "OnObjectiveComplete", StringComparison.OrdinalIgnoreCase))
+                {
+                    objectiveUnlockWaves.Add(mgrId);
+                }
+            }
+
+            var needRoundTicker = string.Equals(victoryMode, "survive_only", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase);
+            var isClearThenExtract = string.Equals(victoryMode, "clear_then_extract", StringComparison.OrdinalIgnoreCase);
+            var activeEnemyWaveCount = 0;
+
             var actorTemplatesOut = new Dictionary<string, object>();
             foreach (var kvp in groupedEnemies)
             {
                 var groupItems = kvp.Value;
                 if (groupItems.Count == 0) continue;
+                activeEnemyWaveCount++;
                 var wcfg = GetDict(wavesMap, kvp.Key);
                 var teamId = GetInt(groupItems[0], "teamId", 2);
                 var mgrName = "CustomEnemy_" + kvp.Key;
                 var trigType = wcfg != null ? (GetString(wcfg, "triggerType") ?? "StartMission") : "StartMission";
                 var inCombat = wcfg != null ? GetBool(wcfg, "inCombat", GetBool(groupItems[0], "inCombat", false)) : GetBool(groupItems[0], "inCombat", false);
-                var suspended = string.Equals(trigType, "OnZoneEnter", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(trigType, "OnWaveEliminated", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(trigType, "OnObjectiveComplete", StringComparison.OrdinalIgnoreCase);
+                var turnPhase = "StartMission";
+                var suspended = false;
+                object statusThreshold = null;
 
-                if (string.Equals(trigType, "OnZoneEnter", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(trigType, "RoundDelay", StringComparison.OrdinalIgnoreCase))
                 {
+                    var targetRound = ClampInt(wcfg != null ? GetInt(wcfg, "triggerRound", 2) : 2, 2, 20);
+                    turnPhase = "StartTurn";
+                    needRoundTicker = true;
+                    inCombat = true;
+                    statusThreshold = new Dictionary<string, object> { { "id", 524390 }, { "comparison", "GreaterOrEqual" }, { "value", targetRound - 1 } };
+                }
+                else if (string.Equals(trigType, "OnZoneEnter", StringComparison.OrdinalIgnoreCase))
+                {
+                    turnPhase = "ContinueTurn";
+                    suspended = true;
+                    inCombat = true;
                     var zc = wcfg != null ? GetList(wcfg, "triggerZoneCells") : null;
                     if (zc != null && zc.Count > 0)
                     {
@@ -2232,6 +2521,37 @@ namespace Shadowrun.LocalService.Core.Levels
                         });
                     }
                 }
+                else if (string.Equals(trigType, "OnWaveEliminated", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trigType, "OnObjectiveComplete", StringComparison.OrdinalIgnoreCase))
+                {
+                    turnPhase = "ContinueTurn";
+                    suspended = true;
+                    inCombat = true;
+                }
+
+                var deathActsOut = new List<object>();
+                if (isClearThenExtract)
+                {
+                    deathActsOut.Add(new Dictionary<string, object>
+                    {
+                        { "id", 393243 },
+                        { "numbers", new Dictionary<string, object> { { "StatusValueId", 524396 }, { "Delta", 1 } } },
+                        { "strings", new Dictionary<string, object>() },
+                    });
+                }
+                List<string> deps;
+                if (deathUnlocksByWave.TryGetValue(kvp.Key, out deps))
+                {
+                    for (var d = 0; d < deps.Count; d++)
+                    {
+                        deathActsOut.Add(new Dictionary<string, object>
+                        {
+                            { "id", 393246 },
+                            { "strings", new Dictionary<string, object> { { "TriggerId", deps[d] } } },
+                            { "numbers", new Dictionary<string, object>() },
+                        });
+                    }
+                }
 
                 for (var i = 0; i < groupItems.Count; i++)
                 {
@@ -2241,7 +2561,7 @@ namespace Shadowrun.LocalService.Core.Levels
                     var curSid = sid++;
                     spawnsOut.Add(new Dictionary<string, object>
                     {
-                        { "id", curSid },
+                        { "id", "Spawnpoint:" + curSid.ToString(CultureInfo.InvariantCulture) },
                         { "guid", "custom_enemy_" + curSid.ToString(CultureInfo.InvariantCulture) },
                         { "player_spawn", false },
                         { "henchman_spawn", false },
@@ -2261,20 +2581,151 @@ namespace Shadowrun.LocalService.Core.Levels
                     { "team", teamId },
                     { "suspended", suspended },
                     { "one_shot", true },
-                    { "turn_phase", suspended ? "ContinueTurn" : "StartMission" },
+                    { "turn_phase", turnPhase },
                     { "in_combat_after_spawn", inCombat },
+                    { "delay", 0 },
+                    { "status_threshold", statusThreshold },
+                    { "groups", new object[] { new Dictionary<string, object> { { "index", 0 }, { "weight", 1.0 }, { "spawn_activities", new object[0] }, { "death_activities", new object[0] } } } },
+                    { "spawn_activities", new object[0] },
+                    { "death_activities", deathActsOut.ToArray() },
+                };
+            }
+
+            // Objective terminals (matching BuildOfficialModularLevel 1:1)
+            if (objNodes.Count > 0)
+            {
+                spawnManagersOut["CustomObjectiveTerminals"] = new Dictionary<string, object>
+                {
+                    { "team", 1 },
+                    { "suspended", false },
+                    { "one_shot", true },
+                    { "turn_phase", "StartMission" },
+                    { "in_combat_after_spawn", false },
                     { "delay", 0 },
                     { "groups", new object[] { new Dictionary<string, object> { { "index", 0 }, { "weight", 1.0 }, { "spawn_activities", new object[0] }, { "death_activities", new object[0] } } } },
                     { "spawn_activities", new object[0] },
                     { "death_activities", new object[0] },
                 };
+                for (var i = 0; i < objNodes.Count; i++)
+                {
+                    var on = objNodes[i] as Dictionary<string, object>;
+                    if (on == null) continue;
+                    var curSid = sid++;
+                    var onActsOut = new List<object>
+                    {
+                        new Dictionary<string, object>
+                        {
+                            { "id", 393243 },
+                            { "numbers", new Dictionary<string, object> { { "StatusValueId", 524395 }, { "Delta", 1 } } },
+                            { "strings", new Dictionary<string, object>() },
+                        },
+                    };
+                    for (var w = 0; w < objectiveUnlockWaves.Count; w++)
+                    {
+                        onActsOut.Add(new Dictionary<string, object>
+                        {
+                            { "id", 393246 },
+                            { "strings", new Dictionary<string, object> { { "TriggerId", objectiveUnlockWaves[w] } } },
+                            { "numbers", new Dictionary<string, object>() },
+                        });
+                    }
+                    var specWave = GetString(on, "triggersWave");
+                    if (!IsNullOrWhiteSpace(specWave))
+                    {
+                        onActsOut.Add(new Dictionary<string, object>
+                        {
+                            { "id", 393246 },
+                            { "strings", new Dictionary<string, object> { { "TriggerId", "CustomEnemy_" + specWave.Trim() } } },
+                            { "numbers", new Dictionary<string, object>() },
+                        });
+                    }
+                    spawnsOut.Add(new Dictionary<string, object>
+                    {
+                        { "id", "Spawnpoint:" + curSid.ToString(CultureInfo.InvariantCulture) },
+                        { "guid", "custom_obj_" + curSid.ToString(CultureInfo.InvariantCulture) },
+                        { "spawnpoint_id", "custom_obj_" + (i + 1).ToString(CultureInfo.InvariantCulture) },
+                        { "player_spawn", false },
+                        { "henchman_spawn", false },
+                        { "manager", "CustomObjectiveTerminals" },
+                        { "team", 1 },
+                        { "template", 721597L },
+                        { "display_name", GetString(on, "label") ?? ("Terminal " + (i + 1).ToString(CultureInfo.InvariantCulture)) },
+                        { "is_role_spawn", false },
+                        { "interaction_object_override", true },
+                        { "interaction_skill", 90006 },
+                        { "on_activate", onActsOut.ToArray() },
+                        { "on_deactivate", new object[0] },
+                        { "status_activities", new object[0] },
+                        { "blocked_cells", new object[0] },
+                        { "position", new[] { GetInt(on, "x", 0), GetInt(on, "y", 0) } },
+                        { "view", new[] { 0, 1 } },
+                    });
+                }
             }
 
-            if (extractionCells.Count > 0)
+            for (var ri = 0; ri < customRules.Count && ri < 32; ri++)
             {
-                var extLocked = string.Equals(victoryMode, "clear_then_extract", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase);
+                var rd = customRules[ri] as Dictionary<string, object>;
+                if (rd == null) continue;
+                var cond = GetString(rd, "condition") ?? "round_reached";
+                var act = GetString(rd, "action") ?? "unlock_extraction";
+                Dictionary<string, object> actDict = null;
+                if (string.Equals(act, "unlock_extraction", StringComparison.OrdinalIgnoreCase))
+                {
+                    actDict = new Dictionary<string, object> { { "id", 393246 }, { "strings", new Dictionary<string, object> { { "TriggerId", "GOTO:Final" } } }, { "numbers", new Dictionary<string, object>() } };
+                }
+                else if (string.Equals(act, "win_mission", StringComparison.OrdinalIgnoreCase))
+                {
+                    actDict = new Dictionary<string, object> { { "id", 393249 }, { "numbers", new Dictionary<string, object> { { "TeamA", 0 } } }, { "strings", new Dictionary<string, object>() } };
+                }
+                else if (string.Equals(act, "spawn_wave", StringComparison.OrdinalIgnoreCase))
+                {
+                    var tw = GetString(rd, "targetWave");
+                    if (!IsNullOrWhiteSpace(tw))
+                    {
+                        actDict = new Dictionary<string, object> { { "id", 393246 }, { "strings", new Dictionary<string, object> { { "TriggerId", "CustomEnemy_" + tw.Trim() } } }, { "numbers", new Dictionary<string, object>() } };
+                    }
+                }
+                if (actDict == null) continue;
+                if (string.Equals(cond, "round_reached", StringComparison.OrdinalIgnoreCase))
+                {
+                    needRoundTicker = true;
+                    objectivesOut.Add(new Dictionary<string, object>
+                    {
+                        { "id", "RULE_" + ri.ToString(CultureInfo.InvariantCulture) },
+                        { "status", 524390 },
+                        { "threshold", ClampInt(GetInt(rd, "round", 3), 1, 30) },
+                        { "comparison", "GreaterOrEqual" },
+                        { "one_shot", true },
+                        { "suspended", false },
+                        { "triggered_by", "StatusValue" },
+                        { "activities", new object[] { actDict } },
+                    });
+                }
+            }
+
+            if (needRoundTicker)
+            {
+                tickTriggersOut.Add(new Dictionary<string, object>
+                {
+                    { "id", "TICK:CustomRoundCounter" },
+                    { "status_value_id", 524390 },
+                    { "delta", 1 },
+                    { "one_shot", false },
+                    { "suspended", false },
+                    { "position", new[] { 0, 0 } },
+                    { "on_tick", new object[0] },
+                });
+            }
+
+            var extLocked = (isClearThenExtract && activeEnemyWaveCount > 0)
+                || (string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase) && objNodes.Count > 0)
+                || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase);
+
+            if (extractionCells.Count > 0 && (isClearThenExtract || string.Equals(victoryMode, "extract_only", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase)))
+            {
                 interactionsOut.Add(new Dictionary<string, object>
                 {
                     { "id", "GOTO:Final" },
@@ -2290,6 +2741,77 @@ namespace Shadowrun.LocalService.Core.Levels
                 });
             }
 
+            if (isClearThenExtract && activeEnemyWaveCount > 0)
+            {
+                objectivesOut.Add(new Dictionary<string, object>
+                {
+                    { "id", "GOAL:ClearAll" },
+                    { "status", 524396 },
+                    { "threshold", activeEnemyWaveCount },
+                    { "comparison", "GreaterOrEqual" },
+                    { "one_shot", true },
+                    { "suspended", false },
+                    { "triggered_by", "StatusValue" },
+                    { "activities", new object[] { new Dictionary<string, object> { { "id", 393246 }, { "strings", new Dictionary<string, object> { { "TriggerId", "GOTO:Final" } } }, { "numbers", new Dictionary<string, object>() } } } },
+                });
+            }
+            else if (string.Equals(victoryMode, "hack_and_extract", StringComparison.OrdinalIgnoreCase) && objNodes.Count > 0)
+            {
+                objectivesOut.Add(new Dictionary<string, object>
+                {
+                    { "id", "GOAL:HackAll" },
+                    { "status", 524395 },
+                    { "threshold", objNodes.Count },
+                    { "comparison", "GreaterOrEqual" },
+                    { "one_shot", true },
+                    { "suspended", false },
+                    { "triggered_by", "StatusValue" },
+                    { "activities", new object[] { new Dictionary<string, object> { { "id", 393246 }, { "strings", new Dictionary<string, object> { { "TriggerId", "GOTO:Final" } } }, { "numbers", new Dictionary<string, object>() } } } },
+                });
+            }
+            else if (string.Equals(victoryMode, "hack_only", StringComparison.OrdinalIgnoreCase) && objNodes.Count > 0)
+            {
+                objectivesOut.Add(new Dictionary<string, object>
+                {
+                    { "id", "GOAL:HackAll" },
+                    { "status", 524395 },
+                    { "threshold", objNodes.Count },
+                    { "comparison", "GreaterOrEqual" },
+                    { "one_shot", true },
+                    { "suspended", false },
+                    { "triggered_by", "StatusValue" },
+                    { "activities", new object[] { new Dictionary<string, object> { { "id", 393249 }, { "numbers", new Dictionary<string, object> { { "TeamA", 0 } } }, { "strings", new Dictionary<string, object>() } } } },
+                });
+            }
+            else if (string.Equals(victoryMode, "survive_only", StringComparison.OrdinalIgnoreCase))
+            {
+                objectivesOut.Add(new Dictionary<string, object>
+                {
+                    { "id", "GOAL:Survive" },
+                    { "status", 524390 },
+                    { "threshold", surviveRounds },
+                    { "comparison", "GreaterOrEqual" },
+                    { "one_shot", true },
+                    { "suspended", false },
+                    { "triggered_by", "StatusValue" },
+                    { "activities", new object[] { new Dictionary<string, object> { { "id", 393249 }, { "numbers", new Dictionary<string, object> { { "TeamA", 0 } } }, { "strings", new Dictionary<string, object>() } } } },
+                });
+            }
+            else if (string.Equals(victoryMode, "survive_then_extract", StringComparison.OrdinalIgnoreCase))
+            {
+                objectivesOut.Add(new Dictionary<string, object>
+                {
+                    { "id", "GOAL:Survive" },
+                    { "status", 524390 },
+                    { "threshold", surviveRounds },
+                    { "comparison", "GreaterOrEqual" },
+                    { "one_shot", true },
+                    { "suspended", false },
+                    { "triggered_by", "StatusValue" },
+                    { "activities", new object[] { new Dictionary<string, object> { { "id", 393246 }, { "strings", new Dictionary<string, object> { { "TriggerId", "GOTO:Final" } } }, { "numbers", new Dictionary<string, object>() } } } },
+                });
+            }
+
             var victoryOut = new List<object>();
             victoryOut.Add(new Dictionary<string, object>
             {
@@ -2297,6 +2819,15 @@ namespace Shadowrun.LocalService.Core.Levels
                 { "wins_when_all_opponents_eliminated", string.Equals(victoryMode, "eliminate_all", StringComparison.OrdinalIgnoreCase) && enemySpawns.Count > 0 },
                 { "status_conditions", new object[0] },
             });
+            for (var i = 0; i < hostileTeams.Count; i++)
+            {
+                victoryOut.Add(new Dictionary<string, object>
+                {
+                    { "team_id", hostileTeams[i] },
+                    { "wins_when_all_opponents_eliminated", true },
+                    { "status_conditions", new object[0] },
+                });
+            }
 
             return new Dictionary<string, object>
             {
@@ -2312,9 +2843,9 @@ namespace Shadowrun.LocalService.Core.Levels
                 { "spawn_managers", spawnManagersOut },
                 { "doors", doorsOut.ToArray() },
                 { "interactions", interactionsOut.ToArray() },
-                { "objectives", new object[0] },
+                { "objectives", objectivesOut.ToArray() },
                 { "points_of_interest", new object[0] },
-                { "tick_triggers", new object[0] },
+                { "tick_triggers", tickTriggersOut.ToArray() },
                 { "victory_conditions", victoryOut.ToArray() },
                 { "actor_templates", actorTemplatesOut },
                 { "weapons", new object[0] },
