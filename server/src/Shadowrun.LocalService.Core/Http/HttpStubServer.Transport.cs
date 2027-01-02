@@ -10,7 +10,7 @@ namespace Shadowrun.LocalService.Core.Http
     {
         private const int MaxHttpHeaderBytes = 64 * 1024;
         private const int MaxHttpBodyBytes = 1024 * 1024;
-        private const int MaxCustomLevelHttpBodyBytes = 4 * 1024 * 1024;
+        private const int MaxCustomLevelHttpBodyBytes = 16 * 1024 * 1024;
 
         private static HttpRequest ReadSingleRequest(NetworkStream stream)
         {

@@ -26,6 +26,8 @@ namespace Shadowrun.LocalService.Core.Levels
         public int Height { get; set; }
         public int Difficulty { get; set; }
         public string LightingPreset { get; set; }
+        public string BaseLevelPack { get; set; }
+        public string OriginalLevel { get; set; }
         public string[] SupportedModes { get; set; }
         public string PackSha12 { get; set; }
         public int PackSizeBytes { get; set; }
@@ -44,12 +46,13 @@ namespace Shadowrun.LocalService.Core.Levels
         private static readonly JavaScriptSerializer Json = CreateSerializer();
         private readonly object _lock = new object();
         private readonly string _rootDir;
+        private readonly string _streamingAssetsLevelsDir;
         private readonly RequestLogger _logger;
 
         private static JavaScriptSerializer CreateSerializer()
         {
             var s = new JavaScriptSerializer();
-            s.MaxJsonLength = 16 * 1024 * 1024;
+            s.MaxJsonLength = int.MaxValue;
             return s;
         }
 
@@ -59,6 +62,9 @@ namespace Shadowrun.LocalService.Core.Levels
             _rootDir = options != null && !IsNullOrWhiteSpace(options.CustomLevelsDir)
                 ? options.CustomLevelsDir
                 : Path.Combine(Path.Combine(Directory.GetCurrentDirectory(), "data"), "custom-levels");
+            _streamingAssetsLevelsDir = options != null && !IsNullOrWhiteSpace(options.StreamingAssetsDir)
+                ? Path.Combine(options.StreamingAssetsDir, "levels")
+                : null;
 
             try
             {
@@ -279,7 +285,7 @@ namespace Shadowrun.LocalService.Core.Levels
             string sourceJson,
             bool isAdmin = false)
         {
-            var compile = CustomLevelCompiler.Compile(sourceJson, forcedLevelId);
+            var compile = CustomLevelCompiler.Compile(sourceJson, forcedLevelId, _streamingAssetsLevelsDir);
             if (!compile.Ok)
             {
                 return new Dictionary<string, object>
@@ -355,6 +361,8 @@ namespace Shadowrun.LocalService.Core.Levels
                         Height = compile.Height,
                         Difficulty = compile.Difficulty,
                         LightingPreset = compile.LightingPreset,
+                        BaseLevelPack = compile.BaseLevelPack ?? string.Empty,
+                        OriginalLevel = compile.OriginalLevel ?? string.Empty,
                         SupportedModes = compile.SupportedModes,
                         PackSha12 = compile.PackSha12,
                         PackSizeBytes = compile.BrPackBytes != null ? compile.BrPackBytes.Length : 0,
@@ -515,10 +523,24 @@ namespace Shadowrun.LocalService.Core.Levels
 
                 levelData = LevelData.CreateFromSerializableLevel(CustomMapPrefix + id, serializableLevel);
 
-                // Clone a baseline MissionDefinition from staticData so Factions, SupportedPlaymodes, etc. are valid
-                var templateMission = staticData != null && staticData.Globals != null && staticData.Globals.MissionData != null
-                    ? staticData.Globals.MissionData.MissionDefinitions.FirstOrDefault(m => m != null && m.Factions != null && m.Factions.Length > 0)
-                    : null;
+                // Prefer matching the original campaign MissionDefinition when BaseLevelPack/OriginalLevel is set
+                MissionDefinition templateMission = null;
+                if (staticData != null && staticData.Globals != null && staticData.Globals.MissionData != null && staticData.Globals.MissionData.MissionDefinitions != null)
+                {
+                    var matchKey = meta != null && !IsNullOrWhiteSpace(meta.BaseLevelPack)
+                        ? meta.BaseLevelPack.Trim()
+                        : (meta != null && !IsNullOrWhiteSpace(meta.OriginalLevel) ? meta.OriginalLevel.Trim() : string.Empty);
+                    if (!IsNullOrWhiteSpace(matchKey))
+                    {
+                        templateMission = staticData.Globals.MissionData.MissionDefinitions.FirstOrDefault(m =>
+                            m != null && (string.Equals(m.Level, matchKey, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(m.Name, matchKey, StringComparison.OrdinalIgnoreCase)));
+                    }
+                    if (templateMission == null)
+                    {
+                        templateMission = staticData.Globals.MissionData.MissionDefinitions.FirstOrDefault(m => m != null && m.Factions != null && m.Factions.Length > 0);
+                    }
+                }
 
                 missionDefinition = new MissionDefinition
                 {
@@ -526,11 +548,11 @@ namespace Shadowrun.LocalService.Core.Levels
                     Level = CustomMapPrefix + id,
                     DisplayName = meta != null && !IsNullOrWhiteSpace(meta.Title) ? meta.Title : id,
                     Description = meta != null ? (meta.Description ?? string.Empty) : string.Empty,
-                    Difficulty = meta != null ? meta.Difficulty : 1,
-                    Factions = templateMission != null ? templateMission.Factions : new PlayingFactions[0],
-                    SupportedPlaymodes = templateMission != null ? templateMission.SupportedPlaymodes : new MissionPlaymode[0],
-                    DialogsFromTheOff = new DialogFromTheOff[0],
-                    GoalTexts = new GoalText[0],
+                    Difficulty = meta != null ? meta.Difficulty : (templateMission != null ? templateMission.Difficulty : 1),
+                    Factions = templateMission != null && templateMission.Factions != null ? templateMission.Factions : new PlayingFactions[0],
+                    SupportedPlaymodes = templateMission != null && templateMission.SupportedPlaymodes != null ? templateMission.SupportedPlaymodes : new MissionPlaymode[0],
+                    DialogsFromTheOff = templateMission != null && templateMission.DialogsFromTheOff != null ? templateMission.DialogsFromTheOff : new DialogFromTheOff[0],
+                    GoalTexts = templateMission != null && templateMission.GoalTexts != null ? templateMission.GoalTexts : new GoalText[0],
                 };
                 return true;
             }
@@ -555,6 +577,8 @@ namespace Shadowrun.LocalService.Core.Levels
                 { "height", m.Height },
                 { "difficulty", m.Difficulty },
                 { "lightingPreset", m.LightingPreset ?? "NeonNight" },
+                { "baseLevelPack", m.BaseLevelPack ?? string.Empty },
+                { "originalLevel", m.OriginalLevel ?? string.Empty },
                 { "supportedModes", m.SupportedModes ?? new[] { "Coop", "Adversarial", "GM" } },
                 { "packSha12", m.PackSha12 ?? string.Empty },
                 { "packSizeBytes", m.PackSizeBytes },
